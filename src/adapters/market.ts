@@ -354,11 +354,10 @@ async function archiveMonth(
   const zip = await get(url, signal);
   if (!zip) return null;
   const sum = await get(`${url}.CHECKSUM`, signal);
-  if (sum) {
-    const expected = Buffer.from(sum).toString("utf8").trim().split(/\s+/)[0];
-    if (createHash("sha256").update(zip).digest("hex") !== expected)
-      fail("ARCHIVE_CHECKSUM", `行情归档 ${name} 校验失败`);
-  }
+  if (!sum) return null;
+  const expected = Buffer.from(sum).toString("utf8").trim().split(/\s+/)[0];
+  if (createHash("sha256").update(zip).digest("hex") !== expected)
+    fail("ARCHIVE_CHECKSUM", `行情归档 ${name} 校验失败`);
   return parseArchiveCSV(unzipSingle(zip), symbol);
 }
 

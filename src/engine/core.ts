@@ -124,14 +124,20 @@ export function execute(
     delete st.pending[i.symbol];
     return;
   }
-  const reject = (code: string, reason: string) => {
-    log(st, b, code, reason, i.id);
-    delete st.pending[i.symbol];
-  };
+  const protective =
+      i.side === "SELL" && (i.reason === "STOP_LOSS" || i.reason === "TAKE_PROFIT"),
+    reject = (code: string, reason: string) => {
+      log(st, b, code, reason, i.id);
+      if (!(protective && code === "LIQUIDITY_LIMIT")) delete st.pending[i.symbol];
+    };
   const mid = D(price),
     feeRate = D(cfg.costs.feeBps).div(10000),
     slipRate = D(cfg.costs.slippageBps).div(10000),
-    px = mid.mul(i.side === "BUY" ? D(1).plus(slipRate) : D(1).minus(slipRate));
+    slipped = mid.mul(i.side === "BUY" ? D(1).plus(slipRate) : D(1).minus(slipRate)),
+    tick = D(rule.tickSize),
+    px = (i.side === "BUY" ? slipped.div(tick).ceil() : slipped.div(tick).floor()).mul(
+      tick,
+    );
   const e = equity(st),
     p = st.positions[i.symbol];
   let q: Decimal;
@@ -178,6 +184,20 @@ export function execute(
     q.gt(D(volume).mul(cfg.costs.participationPct).div(100))
   )
     return reject("LIQUIDITY_LIMIT", "订单超过配置的成交量参与上限");
+  const stop =
+    i.side === "BUY"
+      ? i.stopDistance !== undefined
+        ? px.minus(i.stopDistance)
+        : Number(cfg.risk.stopLossPct) > 0
+          ? px.mul(D(1).minus(D(cfg.risk.stopLossPct).div(100)))
+          : D(0)
+      : D(0);
+  if (
+    i.side === "BUY" &&
+    (i.stopDistance !== undefined || Number(cfg.risk.stopLossPct) > 0) &&
+    stop.lte(0)
+  )
+    return reject("INVALID_STOP", "止损价格必须为正，拒绝开仓");
   const value = q.mul(px),
     fee = value.mul(feeRate),
     fillId = `f${++st.sequence}`;
@@ -187,12 +207,7 @@ export function execute(
     st.positions[i.symbol] = {
       quantity: s(q),
       cost: s(value.plus(fee)),
-      stop:
-        i.stopDistance !== undefined
-          ? s(Decimal.max(0, px.minus(i.stopDistance)))
-          : Number(cfg.risk.stopLossPct) > 0
-            ? s(px.mul(D(1).minus(D(cfg.risk.stopLossPct).div(100))))
-            : "0",
+      stop: s(stop.lte(0) ? D(0) : stop),
       take:
         Number(cfg.risk.takeProfitPct) > 0
           ? s(px.mul(D(1).plus(D(cfg.risk.takeProfitPct).div(100))))
@@ -330,6 +345,7 @@ export function assertLedger(st: EngineState, initialCash: string) {
 }
 function signal(history: Bar[], strategy: Strategy): "BUY" | "SELL" | null {
   if (strategy.template === "expr") {
+    if (history.length < historyRequired(strategy)) return null;
     const rules = strategy.rules!,
       [entry, exit] = evaluate(history, [
         compile(rules.entry, "bool"),
@@ -512,6 +528,9 @@ function appendHistory(
   bar: Bar,
   risk?: RunConfig["risk"],
 ) {
+  const prev = st.lastTime[bar.symbol],
+    step = INTERVAL_MS[strategy.interval];
+  if (prev !== undefined && bar.time !== prev + step) st.history[bar.symbol] = [];
   st.lastTime[bar.symbol] = bar.time;
   const history = (st.history[bar.symbol] ??= []);
   history.push(bar);
@@ -698,10 +717,22 @@ function rotate(
     ...st.decisions.at(-1)!.facts,
     ranking: ranked.map((x) => `${x.bar.symbol}:${x.value.toPrecision(8)}`).join(","),
   };
+  const present = new Set(bars.map((b) => b.symbol)),
+    missingHeld = strategy.symbols.filter(
+      (symbol) => st.positions[symbol] && !present.has(symbol),
+    );
+  for (const symbol of missingHeld)
+    log(
+      st,
+      { time: at, symbol },
+      "DATA_GAP",
+      "持仓标的本根缺席，按最近价格估值且不加新仓",
+    );
   // Exits first: held symbols present in this batch that fell out of the target.
   for (const bar of bars)
     if (st.positions[bar.symbol] && !target.has(bar.symbol) && !st.pending[bar.symbol])
       intent(st, bar, "SELL", "ROTATION_OUT", at);
+  if (missingHeld.length) return;
   for (const x of ranked.slice(0, rot.top)) {
     const bar = x.bar;
     if (st.positions[bar.symbol] || st.pending[bar.symbol]) continue;
@@ -715,8 +746,11 @@ function rotate(
   }
 }
 function fillPending(st: EngineState, cfg: RunConfig, bar: Bar, time: number) {
-  const order = st.pending[bar.symbol];
-  if (order && order.signalAt !== time) {
+  const order = st.pending[bar.symbol],
+    protective =
+      order?.side === "SELL" &&
+      (order.reason === "STOP_LOSS" || order.reason === "TAKE_PROFIT");
+  if (order && order.signalAt !== time && !protective) {
     // A hole in the data: the bar the signal was meant for never traded.
     log(st, bar, "DATA_GAP", "行情缺口，原定开盘无成交数据，信号作废", order.id);
     delete st.pending[bar.symbol];
@@ -732,12 +766,19 @@ function fillPending(st: EngineState, cfg: RunConfig, bar: Bar, time: number) {
 }
 function protect(st: EngineState, cfg: RunConfig, bar: Bar, time: number) {
   const p = st.positions[bar.symbol];
-  if (!p) return;
+  if (!p || st.pending[bar.symbol]) return;
   const stop = D(p.stop),
-    take = D(p.take);
+    take = D(p.take),
+    open = D(bar.open);
   let px: string | undefined,
     reason = "";
-  if (stop.gt(0) && D(bar.low).lte(stop)) {
+  if (stop.gt(0) && open.lte(stop)) {
+    px = s(open);
+    reason = "STOP_LOSS";
+  } else if (take.gt(0) && open.gte(take)) {
+    px = s(open);
+    reason = "TAKE_PROFIT";
+  } else if (stop.gt(0) && D(bar.low).lte(stop)) {
     px = s(Decimal.min(bar.open, stop));
     reason = "STOP_LOSS";
   } else if (take.gt(0) && D(bar.high).gte(take)) {
@@ -746,7 +787,14 @@ function protect(st: EngineState, cfg: RunConfig, bar: Bar, time: number) {
   }
   if (px) {
     const i = intent(st, bar, "SELL", reason, time);
-    execute(st, cfg, i, px, bar.volume, time);
+    execute(
+      st,
+      cfg,
+      i,
+      px,
+      st.history[bar.symbol]?.at(-1)?.volume ?? "0",
+      time,
+    );
   }
 }
 // Batch a common market timestamp: no symbol may see another symbol's future close at the open.

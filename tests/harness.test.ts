@@ -4,22 +4,36 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Context, Service } from "@deepseek-ai/cordis";
-import Tools, { type ToolExecutionInput } from "@deepseek-ai/dsh-tools";
+import Tools from "@deepseek-ai/dsh-tools";
+import type { ToolCallId } from "@deepseek-ai/dsh-llm";
+import * as NativeRegistry from "@deepseek-ai/dsh-tool-registry-native";
 import Prompt from "@deepseek-ai/dsh-system-prompt";
+import Projections from "@deepseek-ai/dsh-session-projection";
+import SessionData from "@deepseek-ai/dsh-session-data-persisted";
 import { createScope } from "@deepseek-ai/dsh-scope";
 import type { Agent } from "@deepseek-ai/dsh-agent";
 import QuantService from "../src/host/index.js";
 import RPC from "../src/host/rpc.js";
 import * as plugin from "../src/host/tools.js";
 import { TOOL_TITLES } from "../src/domain/contracts.js";
-import { HostConnectionService } from "@deepseek-ai/dsh-client-connection";
+import {
+  ConnectionAuthentication,
+  HostConnectionService,
+  type HostConnectionHandle,
+} from "@deepseek-ai/dsh-client-connection";
 test("real Harness scope exposes only research tools and rejects unknown writes, malformed or cancelled calls", async () => {
   const dir = mkdtempSync(join(tmpdir(), "quant-harness-")),
     root = new Context();
+  const sessionData = root.plugin(SessionData);
+  await sessionData;
+  const projections = root.plugin(Projections);
+  await projections;
   const prompt = root.plugin(Prompt);
   await prompt;
   const tools = root.plugin(Tools);
   await tools;
+  const native = root.plugin(NativeRegistry);
+  await native;
   const service = root.plugin(QuantService, { dataDirectory: dir });
   await service;
   const agent = {
@@ -38,21 +52,28 @@ test("real Harness scope exposes only research tools and rejects unknown writes,
     args: unknown = {},
     signal = new AbortController().signal,
   ) =>
-    root.tools.execute({
-      name,
-      arguments: args,
-      callId: `q${++n}` as ToolExecutionInput["callId"],
-      agent,
-      signal,
-    });
+    root.tools
+      .execute({
+        calls: [
+          {
+            type: "tool-call",
+            id: `q${++n}` as ToolCallId,
+            name,
+            arguments: JSON.stringify(args),
+          },
+        ],
+        agent,
+        signal,
+      })
+      .then((batch) => batch.results[0]!.result);
   try {
     assert.deepEqual(
-      root.tools.schemas().map((x) => x.name),
+      root.tools.getAll().map((x) => x.name),
       [],
     );
     assert.deepEqual(
       root.tools
-        .schemas(agent)
+        .getAll(agent)
         .map((x) => x.name)
         .sort(),
       Object.keys(TOOL_TITLES).sort(),
@@ -91,8 +112,11 @@ test("real Harness scope exposes only research tools and rejects unknown writes,
     await fiber.dispose();
     await scope.dispose();
     await service.dispose();
+    await native.dispose();
     await tools.dispose();
     await prompt.dispose();
+    await projections.dispose();
+    await sessionData.dispose();
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -102,7 +126,10 @@ test("authenticated Connection exact routes reject non-owner peers, spoofing and
   const connection = root.plugin({
     name: "test-connection",
     apply(ctx: Context) {
-      new HostConnectionService(ctx, [], {} as never);
+      new ConnectionAuthentication(ctx);
+      ctx.inject(["connection:authentication"], (connectionCtx) => {
+        new HostConnectionService(connectionCtx, []);
+      });
     },
   });
   await connection;
@@ -110,8 +137,9 @@ test("authenticated Connection exact routes reject non-owner peers, spoofing and
   await service;
   const rpc = root.plugin(RPC);
   await rpc;
-  const bridge = root.connection.createSharedFetchHandler("/api");
-  const request = (input: unknown, peer = root.connection.browserPeer) =>
+  const host = root.connection as unknown as HostConnectionHandle;
+  const bridge = host.createSharedFetchHandler("/api");
+  const request = (input: unknown, peer = host.browserPeer) =>
     bridge.fetch(
       new Request("http://localhost/api/quant/demo", {
         method: "POST",

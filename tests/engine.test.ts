@@ -5,6 +5,7 @@ import {
   assertLedger,
   D,
   execute,
+  ingestBatch,
   initialState,
   intent,
 } from "../src/engine/core.js";
@@ -174,4 +175,203 @@ test("multi-symbol open fills cannot use another symbol's later close", () => {
     original.state.fills.filter((f) => f.at === bars[5]!.time),
     altered.state.fills.filter((f) => f.at === bars[5]!.time),
   );
+});
+test("expression not/or stay idle while indicators are undefined", () => {
+  const expr = strategySchema.parse({
+    template: "expr",
+    symbols: ["BTCUSDT"],
+    interval: "1h",
+    rules: {
+      version: 1,
+      entry: "not (rsi(close, 14) < 70)",
+      exit: "rsi(close, 14) > 80",
+    },
+  });
+  const result = backtest(expr, { ...config, from: bars[0]!.time }, bars);
+  assert.equal(
+    result.state.fills.filter((f) => f.at <= bars[14]!.time).length,
+    0,
+  );
+});
+test("open beyond take-profit exits at the open even if the low also pierces the stop", () => {
+  const st = initialState("1000");
+  st.cash = "987";
+  st.positions.BTCUSDT = {
+    quantity: "1",
+    cost: "13",
+    stop: "12.35",
+    take: "14.3",
+  };
+  st.prices.BTCUSDT = "13";
+  st.history.BTCUSDT = [
+    {
+      symbol: "BTCUSDT",
+      time: bars[0]!.time,
+      open: "13",
+      high: "13",
+      low: "13",
+      close: "13",
+      volume: "10000",
+    },
+  ];
+  st.lastTime.BTCUSDT = bars[0]!.time;
+  const bar = {
+    symbol: "BTCUSDT",
+    time: bars[1]!.time,
+    open: "19.3",
+    high: "19.5",
+    low: "12",
+    close: "19",
+    volume: "10000",
+  };
+  ingestBatch(st, strategy, { ...config, from: bars[0]!.time }, [bar]);
+  const sell = st.fills.find((f) => f.reason === "TAKE_PROFIT");
+  assert.ok(sell);
+  assert.equal(sell.price, "19.3");
+});
+test("failed protective sells keep the exit intent after price recovers", () => {
+  const c = {
+    ...config,
+    costs: { ...config.costs, participationPct: "1" },
+  };
+  const st = initialState("1000");
+  st.cash = "987";
+  st.positions.BTCUSDT = {
+    quantity: "1",
+    cost: "13",
+    stop: "12.35",
+    take: "0",
+  };
+  st.prices.BTCUSDT = "13";
+  st.history.BTCUSDT = [
+    {
+      symbol: "BTCUSDT",
+      time: bars[0]!.time,
+      open: "13",
+      high: "13",
+      low: "13",
+      close: "13",
+      volume: "1",
+    },
+  ];
+  st.lastTime.BTCUSDT = bars[0]!.time;
+  ingestBatch(st, strategy, { ...c, from: bars[0]!.time }, [
+    {
+      symbol: "BTCUSDT",
+      time: bars[1]!.time,
+      open: "13",
+      high: "13.2",
+      low: "12",
+      close: "12.5",
+      volume: "100000",
+    },
+  ]);
+  assert.equal(st.decisions.at(-1)?.code, "LIQUIDITY_LIMIT");
+  assert.equal(st.pending.BTCUSDT?.reason, "STOP_LOSS");
+  ingestBatch(st, strategy, { ...c, from: bars[0]!.time }, [
+    {
+      symbol: "BTCUSDT",
+      time: bars[2]!.time,
+      open: "20",
+      high: "21",
+      low: "19",
+      close: "20",
+      volume: "100000",
+    },
+  ]);
+  const exit = st.fills.find((f) => f.side === "SELL");
+  assert.ok(exit);
+  assert.equal(exit.reason, "STOP_LOSS");
+  assert.equal(exit.at, bars[2]!.time);
+});
+test("tick size rounds fills against the trader and rejects a zero stop", () => {
+  const tickCfg = {
+      ...config,
+      rules: {
+        BTCUSDT: { ...config.rules.BTCUSDT!, tickSize: "1" },
+      },
+    },
+    st = initialState("1000"),
+    bar = { ...bars[0]!, open: "10.2", close: "10.2", high: "10.2", low: "10.2" },
+    buy = intent(st, bar, "BUY", "fixture", bar.time);
+  execute(st, tickCfg, buy, "10.2", "10000", bar.time);
+  assert.equal(st.fills[0]?.price, "11");
+  const cheap = initialState("1000"),
+    tiny = intent(cheap, bar, "BUY", "atr", bar.time, { stopDistance: "20" });
+  execute(
+    cheap,
+    { ...tickCfg, risk: { ...tickCfg.risk, stopLossPct: "0" } },
+    tiny,
+    "10",
+    "10000",
+    bar.time,
+  );
+  assert.equal(cheap.fills.length, 0);
+  assert.equal(cheap.decisions.at(-1)?.code, "INVALID_STOP");
+});
+test("a missing breakout high after a gap cannot fire on a compressed window", () => {
+  const brk = strategySchema.parse({
+      template: "breakout",
+      symbols: ["BTCUSDT"],
+      interval: "1h",
+      entryPeriod: 3,
+      exitPeriod: 2,
+    }),
+    series: Bar[] = [10, 10, 10, 10, 12, 12, 12].map((close, i) => ({
+      symbol: "BTCUSDT",
+      time: Date.UTC(2025, 0, 1) + i * 3600000,
+      open: String(close),
+      high: String(i === 3 ? 20 : close),
+      low: String(close),
+      close: String(close),
+      volume: "10000",
+    })),
+    gapped = series.filter((_, i) => i !== 3);
+  const intact = backtest(brk, { ...config, from: series[0]!.time }, series),
+    hole = backtest(brk, { ...config, from: series[0]!.time }, gapped);
+  assert.equal(
+    intact.state.fills.some((f) => f.side === "BUY"),
+    false,
+  );
+  assert.equal(
+    hole.state.fills.some((f) => f.side === "BUY"),
+    false,
+  );
+});
+test("rotation cannot add a new symbol while a held symbol is missing", () => {
+  const rot = strategySchema.parse({
+      template: "rotation",
+      symbols: ["BTCUSDT", "ETHUSDT"],
+      interval: "1h",
+      rotation: { version: 1, score: "close", top: 1, every: 1 },
+    }),
+    cfg = {
+      ...config,
+      rules: { BTCUSDT: config.rules.BTCUSDT!, ETHUSDT: config.rules.BTCUSDT! },
+      from: Date.UTC(2025, 0, 1),
+    };
+  const mk = (symbol: string, i: number, close: string): Bar => ({
+    symbol,
+    time: Date.UTC(2025, 0, 1) + i * 3600000,
+    open: close,
+    high: close,
+    low: close,
+    close,
+    volume: "10000",
+  });
+  const both = [0, 1, 2, 3].flatMap((i) => [
+    mk("BTCUSDT", i, "10"),
+    mk("ETHUSDT", i, "9"),
+  ]);
+  const held = backtest(rot, cfg, both);
+  assert.ok(held.state.positions.BTCUSDT);
+  const missing = [
+    ...both,
+    mk("ETHUSDT", 4, "20"),
+    mk("ETHUSDT", 5, "20"),
+  ];
+  const after = backtest(rot, cfg, missing);
+  assert.ok(after.state.positions.BTCUSDT);
+  assert.equal(after.state.positions.ETHUSDT, undefined);
+  assert.ok(after.state.decisions.some((d) => d.code === "DATA_GAP"));
 });

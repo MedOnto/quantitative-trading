@@ -16,6 +16,7 @@ import type {
   ProjectReport,
   ResearchProject,
 } from "../domain/project.js";
+import { needsSelectionBias } from "../domain/project.js";
 import { attributionValues } from "../domain/attribution.js";
 import { robustnessChecks } from "../domain/robustness.js";
 import { buildDiagnostics, diagnosticsMarkdown } from "./diagnostics.js";
@@ -56,6 +57,17 @@ export function evaluate(project: ResearchProject, run: RunRecord): Evaluation {
       code: "SAMPLE_INSUFFICIENT",
       message: `平仓样本 ${m.closedTrades}，低于协议要求 ${t.minClosedTrades}`,
     });
+  const holdout = project.experiments?.find(
+    (e) => e.runId === run.id && e.phase === "holdout",
+  );
+  if (holdout && t.minHoldoutDailyReturns) {
+    const daily = researchQuality(run, 1).dailySamples;
+    if (daily < t.minHoldoutDailyReturns)
+      reasons.push({
+        code: "DURATION_INSUFFICIENT",
+        message: `最终保留区间日收益 ${daily}，低于协议要求 ${t.minHoldoutDailyReturns}`,
+      });
+  }
   if (D(m.maxDrawdownPct).gt(t.maxDrawdownPct))
     reasons.push({
       code: "DRAWDOWN_LIMIT",
@@ -143,7 +155,9 @@ export function evidence(
       ? attributionValues(run)
       : {};
   const uncertainty =
-    project.protocol.acceptance && experiment.phase === "holdout"
+    experiment.phase === "holdout" &&
+    (project.protocol.acceptance ||
+      project.protocol.thresholds.minHoldoutDailyReturns)
       ? [
           "uncertainty.dailySamples",
           "uncertainty.meanDailyReturnLowerPct",
@@ -269,8 +283,9 @@ export function researchConclusion(
   )
     return "rejected";
   if (p.priorExposures?.length) return "inconclusive";
-  // A search protocol is only supported once every trial is accounted for.
-  if (p.protocol.search && p.searchCheck?.verdict !== "pass")
+  // Search, frozen multi-candidate gates, and later appended candidates
+  // stay inconclusive until every trial is accounted for.
+  if (needsSelectionBias(p) && p.searchCheck?.verdict !== "pass")
     return "inconclusive";
   return ["validation", "holdout", "stress"].every((phase) =>
     selected.some((e) => e.phase === phase && e.evaluation?.verdict === "pass"),
@@ -298,9 +313,10 @@ export function makeReport(
             !p.priorExposures?.length
           ? `${p.searchCheck.reason}；当前证据不足以支持推进模拟观察。`
           : "样本或已完成实验不足以支持研究假设，需要补充新的证据。";
-  const diagnostics = p.protocol.robustness
-    ? buildDiagnostics(p, runs, facts)
-    : undefined;
+  const diagnostics =
+    p.protocol.robustness && p.selectedCandidateId
+      ? buildDiagnostics(p, runs, facts)
+      : undefined;
   const limitations = [
     ...researchConditions(p, datasets)
       .filter((c) =>
@@ -310,12 +326,17 @@ export function makeReport(
       )
       .map((c) => `${c.label}：${c.value}。`),
     "固定现货交易对池、只做多、K线级成本与成交模型；不代表真实可成交收益。",
+    "同根K线先按开盘检查保护退出，再按当根高低点检查止损止盈；OHLC无法还原高低点先后，同根同时触及止盈和止损时先处理止损。",
+    "开盘订单和保护退出使用上一根已知成交量限制参与率；模拟盘保护退出按约10秒报价采样，与回测下一根开盘口径不同。",
     datasets.some((d) => d.provenance?.ruleHistory?.length)
-      ? "已提供规则档案的市场按生效和已知时间应用历史规则，其余仍按快照近似；来源真实性未独立认证；期末持仓按收盘估值。"
-      : "交易规则取自当前快照，未还原全部历史规则；期末持仓按收盘估值。",
-    "买入持有基准使用等权初始配置并计入建仓成本，期末按市值估值；不假设自动平仓。",
+      ? "已提供规则档案的市场按生效和已知时间应用历史规则，其余仍按快照近似；来源真实性未独立认证。当前可交易名单也可能与历史时点不同。"
+      : "交易规则取自当前快照，未还原全部历史规则。当前可交易名单也可能与历史时点不同。",
+    "期末持仓按收盘市值计入权益，不含假设平仓成本。",
+    "买入持有基准使用等权初始配置并计入建仓成本，期末按市值估值；不假设自动平仓，也不计入卖出成本。",
+    "数据快照允许缺口策略内的少量缺失；研究委托、评估区间和模拟预热要求连续K线。月度归档缺少校验和时改走公共REST，不把未校验档案当作已验证来源。",
     "开发和验证区间用于候选选择，最终保留区间仅在选定候选后揭示；再次使用本区间不能称为新的盲测。",
     "多个候选、有限参数邻域和时间切分不能消除过拟合；没有通用盈利保证。",
+    "报告同时给出 Sharpe 与最终保留区间日均收益的描述性区间；少于约定日收益时区间记为样本不足。",
     ...(p.protocol.acceptance
       ? [
           `明确验收目标：基准${p.protocol.acceptance.benchmark}；最低绝对收益${p.protocol.acceptance.minReturnPct ?? "未设"}%；每项评估最少${p.protocol.acceptance.minDays}天。`,

@@ -397,10 +397,17 @@ test("conditional robustness completes and restores actual period neighbors with
   restored.closed = true;
   const service = new ProjectService(r);
   try {
-    const data = Array.from({ length: 720 }, (_, i) => ({
-      ...bars[0]!,
-      time: start + i * step,
-    }));
+    const data = Array.from({ length: 720 }, (_, i) => {
+      const p = 100 + 10 * Math.sin(i / 5);
+      return {
+        ...bars[0]!,
+        time: start + i * step,
+        open: String(p),
+        high: String(p + 2),
+        low: String(p - 2),
+        close: String(p + Math.sin(i)),
+      };
+    });
     const ds = r.saveDataset(
       "conditional",
       "BTCUSDT",
@@ -428,7 +435,14 @@ test("conditional robustness completes and restores actual period neighbors with
         datasetIds: [ds.id],
         mode: "protocol",
         robustness: robustnessInput.parse({}),
-        budget: { experiments: 20 },
+        budget: { experiments: 24 },
+        thresholds: {
+          minClosedTrades: 1,
+          minHoldoutDailyReturns: 1,
+          maxDrawdownPct: "100",
+          minExcessReturnPct: "-10000",
+        },
+        selectionBias: false,
         candidates: [
           selected,
           {

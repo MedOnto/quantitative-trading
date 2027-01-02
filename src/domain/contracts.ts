@@ -270,6 +270,10 @@ export interface Account {
   generation: number;
   createdAt: string;
   approvalHash?: string;
+  /** Manual paper accounts are unvalidated observation; research promotion sets validated. */
+  observation?: "validated" | "unvalidated";
+  /** Protective quote sampling interval used while the account is running. */
+  protectIntervalMs?: number;
 }
 export const TOOL_TITLES: Record<string, string> = {
   qt_project_create: "提出研究委托",

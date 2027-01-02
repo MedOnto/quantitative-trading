@@ -19,7 +19,7 @@ import type {
 export const robustnessInput = z
   .object({
     version: z.literal(1).default(1),
-    parameterVersion: z.literal(2).optional(),
+    parameterVersion: z.union([z.literal(2), z.literal(3)]).optional(),
     costMultipliers: z
       .array(z.number().gt(1).max(10))
       .min(1)
@@ -28,7 +28,7 @@ export const robustnessInput = z
       .default([1.5, 2, 3]),
     parameterShiftPct: z.number().int().min(10).max(50).default(20),
     walkForwardFolds: z.number().int().min(2).max(4).default(3),
-    minPassRatePct: z.number().min(1).max(100).default(50),
+    minPassRatePct: z.number().min(1).max(100).default(66.66),
   })
   .strict();
 export type RobustnessProtocol = z.infer<typeof robustnessInput>;
@@ -60,16 +60,18 @@ export function minimumExperiments(
     candidateCount * 2 +
     2 +
     (r
-      ? r.costMultipliers.length + 2 + r.walkForwardFolds * (initialCount + 1)
+      ? r.costMultipliers.length +
+        (r.parameterVersion === 2 ? 2 : 4) +
+        r.walkForwardFolds * (initialCount + 1)
       : 0)
   );
 }
 export function parameterNeighbors(
   strategy: Strategy,
   shiftPct: number,
-  parameterVersion: 1 | 2 = 2,
+  parameterVersion: 1 | 2 | 3 = 2,
 ) {
-  if (strategy.conditions && parameterVersion === 2) {
+  if (strategy.conditions && parameterVersion !== 1) {
     const first = strategy.conditions.entry[0]!;
     const upper = Math.min(1000, Math.floor(2003 / first.factor) - 2);
     const delta = Math.max(1, Math.round((first.period * shiftPct) / 100));
@@ -124,19 +126,33 @@ export function parameterNeighbors(
           all.findIndex((y) => JSON.stringify(y) === JSON.stringify(x)) === i,
       );
   }
-  const key = strategy.template === "sma_cross" ? "slow" : "entryPeriod";
-  const lower = key === "slow" ? strategy.fast + 1 : 2;
-  const upper = key === "slow" ? 2000 : 1000;
-  const delta = Math.max(1, Math.round((strategy[key] * shiftPct) / 100));
-  return [
-    ...new Set(
-      [-1, 1].map((sign) =>
-        Math.max(lower, Math.min(upper, strategy[key] + sign * delta)),
+  const keys =
+    strategy.template === "sma_cross"
+      ? parameterVersion === 3
+        ? (["fast", "slow"] as const)
+        : (["slow"] as const)
+      : parameterVersion === 3
+        ? (["entryPeriod", "exitPeriod"] as const)
+        : (["entryPeriod"] as const);
+  return keys.flatMap((key) => {
+    const lower =
+      key === "slow"
+        ? strategy.fast + 1
+        : key === "fast"
+          ? 2
+          : 2;
+    const upper = key === "slow" ? 2000 : key === "fast" ? strategy.slow - 1 : 1000;
+    const delta = Math.max(1, Math.round((strategy[key] * shiftPct) / 100));
+    return [
+      ...new Set(
+        [-1, 1].map((sign) =>
+          Math.max(lower, Math.min(upper, strategy[key] + sign * delta)),
+        ),
       ),
-    ),
-  ]
-    .filter((value) => value !== strategy[key])
-    .map((value) => ({ ...strategy, [key]: value }));
+    ]
+      .filter((value) => value !== strategy[key])
+      .map((value) => ({ ...strategy, [key]: value }));
+  });
 }
 export function successfulDiagnostic(p: ResearchProject, key: string) {
   return p.experiments.find(
@@ -182,11 +198,13 @@ export function diagnosticPlan(
       ...p.ranges.validation,
       diagnostic: {
         key:
-          definition.conditions && r.parameterVersion === 2
+          definition.conditions && (r.parameterVersion ?? 1) !== 1
             ? `parameter:conditions:entry:0:period:${definition.conditions.entry[0]!.period}`
             : definition.rules || definition.rotation
               ? `parameter:${definition.template}:${fnv1a(JSON.stringify(definition.rules ?? definition.rotation))}`
-              : `parameter:${definition.slow}:${definition.entryPeriod}`,
+              : r.parameterVersion === 3
+                ? `parameter:${definition.fast}:${definition.slow}:${definition.entryPeriod}:${definition.exitPeriod}`
+                : `parameter:${definition.slow}:${definition.entryPeriod}`,
         definition,
         baseDefinition: selected,
       },

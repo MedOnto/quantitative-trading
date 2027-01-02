@@ -58,6 +58,7 @@ const fmt = (v: unknown, digits = 2) =>
     : Number(v).toLocaleString("zh-CN", { maximumFractionDigits: digits });
 const date = (v: number | string) =>
   new Date(v).toLocaleString("zh-CN", { hour12: false });
+const utcMs = (v: string) => Date.parse(`${v}Z`);
 const labels: Record<string, string> = {
   queued: "排队中",
   running: "运行中",
@@ -467,8 +468,8 @@ export function Studio({
       ),
     },
     costs,
-    ...(rangeFrom ? { from: new Date(rangeFrom).getTime() } : {}),
-    ...(rangeTo ? { to: new Date(rangeTo).getTime() } : {}),
+    ...(rangeFrom ? { from: utcMs(rangeFrom) } : {}),
+    ...(rangeTo ? { to: utcMs(rangeTo) } : {}),
   });
   const chooseRun = (id: string) => {
     setRunId(id);
@@ -1141,8 +1142,8 @@ export function Studio({
             <section className="card">
               <h2>准备历史行情</h2>
               <p className="hint">
-                公共行情无需交易密钥。时间输入按浏览器本地时区解释，内部统一
-                UTC。每个快照只接受连续、已收盘的数据。
+                公共行情无需交易密钥。时间输入按 UTC 解释。快照允许最多 1%
+                缺失且单个缺口不超过 72 小时；研究委托、评估区间和模拟预热必须连续。
               </p>
               <div className="grid">
                 <label>
@@ -1166,7 +1167,7 @@ export function Studio({
                   </select>
                 </label>
                 <label>
-                  开始时间
+                  开始时间（UTC）
                   <input
                     type="datetime-local"
                     value={from}
@@ -1174,7 +1175,7 @@ export function Studio({
                   />
                 </label>
                 <label>
-                  结束时间
+                  结束时间（UTC）
                   <input
                     type="datetime-local"
                     value={to}
@@ -1190,8 +1191,8 @@ export function Studio({
                     symbol: dataSymbol,
                     interval: dataInterval,
                     refresh: forceRefresh,
-                    from: new Date(from).getTime(),
-                    to: new Date(to).getTime(),
+                    from: utcMs(from),
+                    to: utcMs(to),
                   })
                 }
               >
@@ -1292,7 +1293,11 @@ export function Studio({
                 <small>
                   {date(d.from)} — {date(d.to)}
                 </small>
-                <small>质量检查通过 · 无缺口 · 无重复</small>
+                <small>
+                  {d.quality.valid
+                    ? "质量检查通过 · 连续 · 无重复"
+                    : `已按缺口策略保存 · ${d.quality.gaps} 处缺口 · 不能用于研究委托`}
+                </small>
                 <details>
                   <summary>来源与数据身份</summary>
                   <p className="mono">
@@ -1362,7 +1367,7 @@ export function Studio({
               </div>
               <div className="grid">
                 <label>
-                  评估起点（可选）
+                  评估起点（可选，UTC）
                   <input
                     type="datetime-local"
                     value={rangeFrom}
@@ -1370,7 +1375,7 @@ export function Studio({
                   />
                 </label>
                 <label>
-                  评估终点（可选）
+                  评估终点（可选，UTC）
                   <input
                     type="datetime-local"
                     value={rangeTo}
@@ -1606,6 +1611,14 @@ export function Studio({
             />
             <section className="card">
               <h2>创建模拟账户</h2>
+              <p className="hint">
+                回测在信号后的下一根开盘成交。模拟盘在收盘后按当时公共报价成交，保护退出约每{" "}
+                {10} 秒采样。两者成交口径不同，复盘数字不能写成回测已经兑现。
+                有重叠历史快照时，请用研究增强实验室的同区间成交对账核对差异。
+              </p>
+              <button onClick={() => setTab("overview")}>
+                打开同区间成交对账
+              </button>
               <label>
                 已发布策略
                 <select
@@ -1647,6 +1660,9 @@ export function Studio({
                   <h3>{a.name}</h3>
                   <span className="badge">{labels[a.status]}</span>
                 </div>
+                {a.observation === "unvalidated" && (
+                  <p className="hint">未经验收观察：该账户由手工发布策略创建，不是研究报告晋级结果。</p>
+                )}
                 <div>
                   <small>最后有效估值权益 / USDT</small>
                   <div className="balance">

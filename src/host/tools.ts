@@ -29,7 +29,6 @@ const json = { type: "json", required: true } as const;
 export function apply(ctx: Context) {
   const q = ctx.quant,
     r = q.research;
-  ctx.tools.presentAs("native");
   ctx.tools.guard((exec) =>
     !Object.hasOwn(TOOL_TITLES, exec.name)
       ? "量化预设仅允许 qt_* 工具"
@@ -209,12 +208,10 @@ export function apply(ctx: Context) {
         gaps = gapReport(bars, dataset.interval);
       const active = r.store
         .list<ResearchProject>("project")
-        .find(
-          (p) =>
-            p.sourceSessionId === exec.agent?.session.id &&
-            p.datasetIds.includes(dataset.id) &&
-            !p.holdoutRevealedAt,
-        );
+        .filter(
+          (p) => p.datasetIds.includes(dataset.id) && !p.selectionHash,
+        )
+        .sort((a, b) => a.ranges.validation.to - b.ranges.validation.to)[0];
       return {
         ...dataset,
         quality: {
@@ -225,7 +222,7 @@ export function apply(ctx: Context) {
           policy: GAP_POLICY,
           handling: "缺失的预定开盘不成交，信号作废并记 DATA_GAP；不补造 K 线",
         },
-        storage: "json",
+        storage: "sqlite",
         bars: bars
           .filter((b) => b.time >= x.from)
           .filter((b) => !active || b.time <= active.ranges.validation.to)

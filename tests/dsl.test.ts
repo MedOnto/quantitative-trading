@@ -114,6 +114,11 @@ test("cross detection uses the previous and current closed bar only", () => {
   }
 });
 
+test("not and or stay false while any operand is still undefined", () => {
+  const n = parse("not (rsi(close, 14) < 70)", "bool");
+  for (let i = 0; i < 14; i++)
+    assert.equal(evaluate(bars.slice(0, i + 1), [n]).conditions[0], false);
+});
 test("whole-series flags agree with bar-by-bar evaluation on the same history", async () => {
   const { ColumnEvaluator, compile, evaluate, periodsOf, substitutePeriods, print } = await import("../src/domain/dsl.js");
   let x = 11,

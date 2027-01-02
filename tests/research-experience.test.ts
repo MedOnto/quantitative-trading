@@ -339,17 +339,17 @@ test("robust research opt-in reserves the visible experiment budget and submits 
     const label = ui.find("label", "启用稳健性研究");
     label.props.children[0].props.onChange({ target: { checked: true } });
     await ui.flush();
-    assert.match(ui.text(), /至少需要 20 个实验/);
+    assert.match(ui.text(), /至少需要 22 个实验/);
     ui.find("form").props.onSubmit({ preventDefault() {} });
     await ui.flush();
     assert.equal(writes.length, 1);
-    assert.equal(writes[0].budget.experiments, 20);
+    assert.equal(writes[0].budget.experiments, 22);
     assert.deepEqual(
       Array.from(writes[0].robustness.costMultipliers),
       [1.5, 2, 3],
     );
     assert.equal(writes[0].robustness.walkForwardFolds, 3);
-    assert.equal(writes[0].robustness.minPassRatePct, 50);
+    assert.equal(writes[0].robustness.minPassRatePct, 66.66);
   } finally {
     ui.unmount();
   }

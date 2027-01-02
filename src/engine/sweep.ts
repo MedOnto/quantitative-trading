@@ -1,5 +1,6 @@
 import { INTERVAL_MS, type Bar, type RunConfig, type Strategy } from "../domain/contracts.js";
 import { fail } from "../domain/schemas.js";
+import { historyRequired } from "../domain/conditions.js";
 import {
   ColumnEvaluator,
   DslError,
@@ -208,6 +209,15 @@ export class SweepCache {
 }
 
 const floorTo = (q: number, step: number) => Math.floor(q / step + 1e-9) * step;
+const tickDecimals = (tick: number) => {
+  const text = String(tick),
+    dot = text.indexOf(".");
+  return dot < 0 ? 0 : text.length - dot - 1;
+};
+const alignTick = (px: number, tick: number, buy: boolean) => {
+  const n = buy ? Math.ceil(px / tick - 1e-12) : Math.floor(px / tick + 1e-12);
+  return Number((n * tick).toFixed(tickDecimals(tick)));
+};
 
 export function sweepOne(
   cache: SweepCache,
@@ -245,7 +255,24 @@ export function sweepOne(
     prefix = sma ? cache.closePrefix() : null,
     hi = sma || flags ? null : cache.priorMax(p.entryPeriod),
     lo = sma || flags ? null : cache.priorMin(p.exitPeriod),
-    warm = flags ? 1 : sma ? p.slow + 1 : Math.max(p.entryPeriod, p.exitPeriod) + 1;
+    warm = flags
+      ? historyRequired(
+          {
+            template: "expr",
+            symbols: [c.symbol],
+            interval: c.interval,
+            rules: p.rules!,
+            fast: 2,
+            slow: 3,
+            entryPeriod: 2,
+            exitPeriod: 2,
+          },
+          r,
+        )
+      : sma
+        ? p.slow + 1
+        : Math.max(p.entryPeriod, p.exitPeriod) + 1,
+    tick = Number(rule.tickSize);
   let cash = initial,
     qty = 0,
     cost = 0,
@@ -311,39 +338,56 @@ export function sweepOne(
     price = c.open[i]!;
     if (active) {
       mark(time, true);
-      if (pending && pendingAt !== time) pending = 0; // data gap: signal void
+      if (pending && pending !== -2 && pendingAt !== time) pending = 0; // data gap: signal void
       if (pending) {
         const vol = i ? c.volume[i - 1]! : 0,
           side = pending;
-        pending = 0;
+        if (side !== -2) pending = 0;
         if (side > 0) {
-          const px = price * (1 + slip),
+          const px = alignTick(price * (1 + slip), tick, true),
             e = cash + qty * price;
           if (!stopped && qty === 0) {
             let target = (e * weight) / px;
             if (r.sizing === "risk") target = (e * riskPct) / (px * (stopPct + 2 * fee + 2 * slip));
             let q = Math.min(target, (e * maxSym) / px, (e * maxExp - (e - cash)) / px, cash / (px * (1 + fee)), maxQty);
             q = floorTo(q, stepSize);
-            if (q > 0 && q >= minQty && q * px >= minNotional && !(part > 0 && q > (vol * part) / 100)) {
+            const nextStop = stopPct > 0 ? px * (1 - stopPct) : 0;
+            if (
+              q > 0 &&
+              q >= minQty &&
+              q * px >= minNotional &&
+              !(part > 0 && q > (vol * part) / 100) &&
+              !(stopPct > 0 && !(nextStop > 0))
+            ) {
               const value = q * px;
               cash -= value + value * fee;
               qty = q;
               cost = value + value * fee;
-              stop = stopPct > 0 ? px * (1 - stopPct) : 0;
+              stop = nextStop;
               take = takePct > 0 ? px * (1 + takePct) : 0;
               trades++;
             }
           }
         } else if (qty > 0) {
           const q = qty;
-          if (!(part > 0 && q > (vol * part) / 100)) sell(price * (1 - slip));
-        }
+          if (!(part > 0 && q > (vol * part) / 100)) {
+            sell(alignTick(price * (1 - slip), tick, false));
+            pending = 0;
+          } else if (side === -2) pending = -2;
+        } else pending = 0;
       }
-      if (qty > 0) {
+      if (qty > 0 && pending !== -2) {
         let px = 0;
-        if (stop > 0 && c.low[i]! <= stop) px = Math.min(price, stop);
+        if (stop > 0 && price <= stop) px = price;
+        else if (take > 0 && price >= take) px = price;
+        else if (stop > 0 && c.low[i]! <= stop) px = Math.min(price, stop);
         else if (take > 0 && c.high[i]! >= take) px = Math.max(price, take);
-        if (px > 0 && !(part > 0 && qty > (c.volume[i]! * part) / 100)) sell(px * (1 - slip));
+        const vol = i ? c.volume[i - 1]! : 0;
+        if (px > 0) {
+          if (!(part > 0 && qty > (vol * part) / 100))
+            sell(alignTick(px * (1 - slip), tick, false));
+          else pending = -2;
+        }
       }
     }
     price = c.close[i]!;
@@ -365,9 +409,11 @@ export function sweepOne(
       const cl = c.close[i]!;
       side = cl > hi![i]! ? 1 : cl < lo![i]! ? -1 : 0;
     }
-    if (side > 0 && qty === 0 && !stopped) pending = 1;
-    else if (side < 0 && qty > 0) pending = -1;
-    pendingAt = at;
+    if (pending !== -2) {
+      if (side > 0 && qty === 0 && !stopped) pending = 1;
+      else if (side < 0 && qty > 0) pending = -1;
+      pendingAt = at;
+    }
   }
   if (lastDay >= 0) {
     daily.push(lastDayEquity);

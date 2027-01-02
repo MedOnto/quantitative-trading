@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Context } from "@deepseek-ai/cordis";
 import Tools from "@deepseek-ai/dsh-tools";
+import * as NativeRegistry from "@deepseek-ai/dsh-tool-registry-native";
 import Prompt from "@deepseek-ai/dsh-system-prompt";
+import Projections from "@deepseek-ai/dsh-session-projection";
+import SessionData from "@deepseek-ai/dsh-session-data-persisted";
 import { createScope } from "@deepseek-ai/dsh-scope";
 import QuantService from "../dist/host/index.js";
 import * as plugin from "../dist/host/tools.js";
@@ -20,7 +23,7 @@ const directory = mkdtempSync(join(tmpdir(), "quant-acceptance-")),
 const fibers = [];
 let scope;
 try {
-  for (const p of [Prompt, Tools]) {
+  for (const p of [SessionData, Projections, Prompt, Tools, NativeRegistry]) {
     const f = root.plugin(p);
     await f;
     fibers.push(f);
@@ -43,13 +46,19 @@ try {
   fibers.push(tools);
   let n = 0;
   async function call(name, args = {}) {
-    const output = await root.tools.execute({
-      name,
-      arguments: args,
-      callId: `verify-${++n}`,
+    const batch = await root.tools.execute({
+      calls: [
+        {
+          type: "tool-call",
+          id: `verify-${++n}`,
+          name,
+          arguments: JSON.stringify(args),
+        },
+      ],
       agent,
       signal: AbortSignal.timeout(30000),
     });
+    const output = batch.results[0].result;
     assert.equal(output.isError, false, JSON.stringify(output));
     return JSON.parse(output.content.find((c) => c.type === "text").text).data;
   }

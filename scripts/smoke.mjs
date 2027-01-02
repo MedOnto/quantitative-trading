@@ -122,6 +122,13 @@ try {
       to: d.to,
       datasetIds: [d.id],
       mode: "protocol",
+      thresholds: {
+        minClosedTrades: 1,
+        minHoldoutDailyReturns: 1,
+        maxDrawdownPct: "100",
+        minExcessReturnPct: "-10000",
+      },
+      selectionBias: false,
     },
     "smoke-session",
   );
@@ -141,11 +148,11 @@ try {
   }
   assert.equal(delivery.status, "completed", delivery.error || delivery.reason);
   assert.equal(delivery.experiments.length, 6);
-  assert.equal(delivery.report.facts.length, 48);
+  assert.equal(delivery.report.facts.length, 51);
   assert.equal(delivery.report.conclusion, "inconclusive");
   assert.ok(delivery.selectionHash);
   console.log(
-    "Durable project, six real worker experiments, frozen selection and 48 verified evidence references: PASS",
+    "Durable project, six real worker experiments, frozen selection and 51 verified evidence references: PASS",
   );
 } finally {
   await service.dispose();

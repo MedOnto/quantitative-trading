@@ -72,9 +72,11 @@ function fixture() {
         mode: "protocol",
         thresholds: {
           minClosedTrades: 1,
+          minHoldoutDailyReturns: 1,
           maxDrawdownPct: "100",
           minExcessReturnPct: "-10000",
         },
+        selectionBias: false,
       },
       "cycle-session",
     );

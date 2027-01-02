@@ -55,7 +55,7 @@ function fixture(real = false) {
     datasetIds: [ds.id],
     mode: "protocol",
     search: { version: 1, grid: { fast: [5, 10, 20], slow: [30, 60, 90], entryPeriod: [10, 20, 40], exitPeriod: [5, 10] } },
-    thresholds: { minClosedTrades: 1, maxDrawdownPct: "100", minExcessReturnPct: "-10000" },
+    thresholds: { minClosedTrades: 1, minHoldoutDailyReturns: 1, maxDrawdownPct: "100", minExcessReturnPct: "-10000" },
   };
   const create = (extra: Record<string, unknown> = {}) => service.create({ ...input, ...extra }, "source-session");
   const control = (p: ResearchProject, action: string) =>
@@ -133,7 +133,15 @@ test("search protocol screens on development only, adds confirmed candidates and
     assert.equal(check.trials, 15 + p.candidates.length);
     assert.ok(check.observations >= 30 && check.observations <= 36);
     assert.ok(check.dsr !== null && check.dsr >= 0 && check.dsr <= check.psr!);
-    assert.equal(check.verdict, check.dsr! >= 0.95 ? "pass" : "insufficient");
+    const extraPass =
+      (check.pbo != null && check.pbo <= 0.5) ||
+      (check.realityCheckP != null && check.realityCheckP <= 0.05);
+    assert.equal(
+      check.verdict,
+      check.dsr! >= 0.95 && extraPass && (check.walkForward?.verdict ?? "pass") === "pass"
+        ? "pass"
+        : "insufficient",
+    );
     assert.deepEqual(p.report!.search!.check, check);
     assert.match(p.report!.markdown, /参数搜索与选择偏差/);
     assert.ok(p.report!.limitations.some((s) => s.includes("紧缩 Sharpe")));
@@ -172,7 +180,9 @@ test("a passing gate is required for a supported conclusion and backups carry th
     const withGate = (c: typeof pass | typeof other) => researchConclusion({ ...p, searchCheck: c }, false);
     assert.notEqual(withGate(other), "supported");
     // The gate never upgrades a result the ordinary thresholds do not support.
-    const plain = researchConclusion({ ...p, protocol: { ...p.protocol, search: undefined } }, false);
+    const { search: _search, selectionBias: _bias, ...protocol } = p.protocol;
+    const { searchCheck: _check, ...rest } = p;
+    const plain = researchConclusion({ ...rest, protocol }, false);
     assert.equal(withGate(pass), plain);
     const backup = exportBackup(f.r),
       bad = structuredClone(backup);
@@ -304,9 +314,9 @@ test("expression candidates are searched over their period constants; unsupporte
     assert.equal(f.calls.length, calls);
     assert.equal(q.budgetUsed.experiments, 4);
     const parse = (extra: object) => projectInput.safeParse({ ...f.input, ...extra });
-    assert.match(
-      JSON.stringify(parse({ robustness: { version: 1, costMultipliers: [2], parameterShiftPct: 20, walkForwardFolds: 1, minPassRatePct: 50 }, budget: { experiments: 48 } }).error?.issues),
-      /不能与稳健性协议同时启用/,
+    assert.equal(
+      parse({ robustness: { version: 1, costMultipliers: [2], parameterShiftPct: 20, walkForwardFolds: 2, minPassRatePct: 50 }, budget: { experiments: 48 } }).success,
+      true,
     );
     assert.match(JSON.stringify(parse({ budget: { experiments: 8 } }).error?.issues), /至少需要 10 个实验/);
     assert.equal(parse({}).success, true);

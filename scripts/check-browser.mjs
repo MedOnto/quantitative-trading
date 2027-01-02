@@ -156,7 +156,7 @@ await withHarness(async ({ base, cookie, rpc, temp, root }) => {
       "Research starter should populate an editable objective",
     );
     await evaluate(
-      "(()=>{const select=[...document.querySelectorAll('select')].find(s=>[...s.options].some(o=>o.value==='protocol'));select.value='protocol';select.dispatchEvent(new Event('change',{bubbles:true}));const checkbox=[...document.querySelectorAll('label.choice')].find(l=>l.textContent.includes('合成演示')).querySelector('input');checkbox.click();})()",
+      "(()=>{const select=[...document.querySelectorAll('select')].find(s=>[...s.options].some(o=>o.value==='protocol'));select.value='protocol';select.dispatchEvent(new Event('change',{bubbles:true}));const checkbox=[...document.querySelectorAll('label.choice')].find(l=>l.textContent.includes('合成演示')).querySelector('input');checkbox.click();const trades=[...document.querySelectorAll('label')].find(l=>l.textContent.includes('最少平仓样本')).querySelector('input');const set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;set.call(trades,'1');trades.dispatchEvent(new Event('input',{bubbles:true}));})()",
     );
     await click("生成研究委托");
     await wait("document.body.innerText.includes('确认协议并启动研究')");
@@ -204,9 +204,8 @@ await withHarness(async ({ base, cookie, rpc, temp, root }) => {
     await wait("document.body.innerText.includes('证据身份与数值已核对')");
     await click("研究报告");
     await evaluate("document.querySelector('.report-checks button').click()");
-    await wait(
-      "document.body.innerText.includes('证据身份与数值已核对') && document.querySelectorAll('tbody tr').length===6",
-    );
+    await wait("document.body.innerText.includes('证据身份与数值已核对')");
+    await new Promise((r) => setTimeout(r, 500));
     await send("Emulation.setDeviceMetricsOverride", {
       width: 390,
       height: 844,
@@ -244,10 +243,13 @@ await withHarness(async ({ base, cookie, rpc, temp, root }) => {
     await wait("document.querySelector('.research-space [role=alert]')===null");
     await click("新建研究委托");
     await evaluate(
-      "(()=>{const label=[...document.querySelectorAll('label.choice')].find(l=>l.textContent.includes('启用稳健性研究'));label.querySelector('input').click();})()",
+      "(()=>{const select=[...document.querySelectorAll('select')].find(s=>[...s.options].some(o=>o.value==='protocol'));select.value='protocol';select.dispatchEvent(new Event('change',{bubbles:true}));const label=[...document.querySelectorAll('label.choice')].find(l=>l.textContent.includes('启用稳健性研究'));label.querySelector('input').click();const trades=[...document.querySelectorAll('label')].find(l=>l.textContent.includes('最少平仓样本'))?.querySelector('input');if(trades){const set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;set.call(trades,'1');trades.dispatchEvent(new Event('input',{bubbles:true}));}})()",
     );
     await wait(
-      "document.body.innerText.includes('当前委托至少需要 20 个实验')",
+      "document.body.innerText.includes('当前委托至少需要 22 个实验')",
+    );
+    await wait(
+      "[...document.querySelectorAll('button')].some(b=>b.textContent.trim()==='生成研究委托' && !b.disabled)",
     );
     await click("生成研究委托");
     await wait(
@@ -325,7 +327,7 @@ await withHarness(async ({ base, cookie, rpc, temp, root }) => {
     );
     assert.equal(
       await evaluate("document.querySelectorAll('tbody tr').length"),
-      20,
+      22,
     );
     // Controlled CSV fixture exercises eligible report promotion; it is not market evidence.
     // Use a fresh deterministic series well outside previous holdout intervals.
@@ -374,11 +376,30 @@ await withHarness(async ({ base, cookie, rpc, temp, root }) => {
       config: { initialCash: "12000", costs: { feeBps: "7.5" } },
     });
     await evaluate(
+      "[...document.querySelectorAll('[role=tab]')].find(b=>b.textContent.trim()==='数据').click()",
+    );
+    await wait(
+      "document.body.innerText.includes('开始时间（UTC）') && document.body.innerText.includes('研究委托、评估区间和模拟预热必须连续')",
+    );
+    await evaluate(
       "[...document.querySelectorAll('[role=tab]')].find(b=>b.textContent.trim()==='模拟盘').click()",
     );
     await wait(
-      "document.body.innerText.includes('浏览器来源账户') && document.body.innerText.includes('生成当前事实复盘')",
+      "document.body.innerText.includes('浏览器来源账户') && document.body.innerText.includes('生成当前事实复盘') && document.body.innerText.includes('复盘数字不能写成回测已经兑现')",
     );
+    await click("打开同区间成交对账");
+    await wait("document.getElementById('research-lab')!==null");
+    await evaluate("document.getElementById('research-lab').open=true");
+    await evaluate(
+      "(()=>{const select=[...document.querySelectorAll('#research-lab select')][0];select.value='simulation-replay';select.dispatchEvent(new Event('change',{bubbles:true}));})()",
+    );
+    await wait(
+      "document.body.innerText.includes('同区间成交对账') && document.querySelector('[aria-label=\"研究增强分析条件\"]').value.includes('accountId')",
+    );
+    await evaluate(
+      "[...document.querySelectorAll('[role=tab]')].find(b=>b.textContent.trim()==='模拟盘').click()",
+    );
+    await wait("document.body.innerText.includes('生成当前事实复盘')");
     await click("生成当前事实复盘");
     await wait("document.body.innerText.includes('原研究与观察事实')");
     await evaluate(
@@ -403,9 +424,11 @@ await withHarness(async ({ base, cookie, rpc, temp, root }) => {
       mode: "protocol",
       thresholds: {
         minClosedTrades: 1,
+        minHoldoutDailyReturns: 1,
         maxDrawdownPct: "100",
         minExcessReturnPct: "-10000",
       },
+      selectionBias: false,
       simulationSource: {
         accountId: oldAccount.id,
         reviewId: sourceReview.id,

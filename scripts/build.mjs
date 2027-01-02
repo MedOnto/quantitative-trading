@@ -45,7 +45,7 @@ await build({
   bundle: true,
   platform: "node",
   format: "esm",
-  target: "node22",
+  target: "node24",
   packages: "external",
 });
 const manifest = JSON.parse(readFileSync("package.json", "utf8")),

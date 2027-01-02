@@ -95,6 +95,8 @@ const checkpointShape = z
         generation: timestamp,
         createdAt: z.string(),
         approvalHash: z.string().optional(),
+        observation: z.enum(["validated", "unvalidated"]).optional(),
+        protectIntervalMs: z.number().int().positive().optional(),
       })
       .strict(),
     definition: strategySchema,

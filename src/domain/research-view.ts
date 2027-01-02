@@ -384,8 +384,12 @@ export function checkResearchDraft(
   const candidateCount = input.candidateCount ?? 2;
   const requiredExperiments = Math.max(
     6,
-    minimumExperiments(candidateCount, input.robustness) +
-      searchExperiments(candidateCount, input.search),
+    minimumExperiments(
+      candidateCount,
+      input.robustness
+        ? { ...input.robustness, parameterVersion: 3 }
+        : undefined,
+    ) + searchExperiments(candidateCount, input.search),
   );
   if (
     !Number.isInteger(input.experiments) ||
@@ -418,7 +422,9 @@ export function checkResearchDraft(
             !d.quality.valid),
       )
     )
-      errors.push("每个交易对须选择一份同周期、覆盖完整区间且质量有效的快照。");
+      errors.push(
+        "每个交易对须选择一份同周期、覆盖完整区间且连续的快照。带缺口的快照可以保存，但不能用于研究委托。",
+      );
     if (chosen.some((d) => d?.synthetic))
       warnings.push(
         "选中合成演示数据：只能验证流程，报告不会支持市场有效性判断。",

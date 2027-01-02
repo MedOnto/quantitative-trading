@@ -202,3 +202,101 @@ test("concurrent duplicate starts keep one runtime and two accounts cannot both 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("repeated quote failures pause the paper account instead of leaving it running", async (t) => {
+  let now = Date.UTC(2026, 0, 1, 12);
+  t.mock.method(Date, "now", () => now);
+  const r = new Research(mkdtempSync(join(tmpdir(), "quant-paper-quote-")));
+  const warm: Bar[] = [10, 10, 10, 9, 8].map((p, i) => ({
+    symbol: "BTCUSDT",
+    time: now - (5 - i) * 3600000,
+    open: String(p),
+    high: String(p + 1),
+    low: String(p - 1),
+    close: String(p),
+    volume: "10000",
+  }));
+  let socket: FakeSocket;
+  class FakeSocket {
+    listeners = new Map<string, (e: any) => void>();
+    constructor(_url: string) {
+      socket = this;
+    }
+    addEventListener(name: string, fn: any) {
+      this.listeners.set(name, fn);
+    }
+    close() {}
+    emit(k: any) {
+      this.listeners.get("message")?.({
+        data: JSON.stringify({ data: { k } }),
+      });
+    }
+  }
+  const paper = new Paper(r, {
+    symbols: async () => [{ symbol: "BTCUSDT", rules: DEFAULT_RULES }],
+    download: async () => warm,
+    quote: async () => {
+      throw Error("报价不可用");
+    },
+    WebSocket: FakeSocket as unknown as typeof WebSocket,
+  });
+  try {
+    const s = r.draft(
+      {
+        submissionId: "draft",
+        expectedRevision: 0,
+        name: "报价失败",
+        definition: {
+          template: "sma_cross",
+          symbols: ["BTCUSDT"],
+          interval: "1h",
+          fast: 2,
+          slow: 3,
+        },
+      },
+      "user",
+    );
+    r.publish({ submissionId: "pub", id: s.id, expectedRevision: 1 });
+    const a = r.accountCreate({
+      submissionId: "acc",
+      name: "模拟",
+      strategyId: s.id,
+      config: { costs: { participationPct: "0" } },
+    });
+    const started = await paper.control({
+      submissionId: "start",
+      id: a.id,
+      expectedRevision: 1,
+      action: "start",
+    });
+    assert.equal(
+      (started as Account).protectIntervalMs,
+      10000,
+    );
+    const k = {
+      s: "BTCUSDT",
+      o: "8",
+      h: "13",
+      l: "7",
+      c: "12",
+      v: "10000",
+      x: true,
+    };
+    for (let i = 0; i < 3; i++) {
+      now += 3600000;
+      r.store.db.prepare("UPDATE lease SET expires=?").run(now + 120000);
+      socket!.emit({ ...k, t: now - 3600000 });
+      for (let n = 0; n < 10; n++)
+        await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    const state = r.store.get<Account>("account", a.id);
+    assert.equal(state.status, "paused");
+    assert.match(state.error, /报价连续失败/);
+    assert.equal(state.protectIntervalMs, 10000);
+  } finally {
+    paper.close();
+    const dir = r.directory;
+    await r.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

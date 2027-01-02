@@ -178,21 +178,34 @@ export const projectInput = z
       })),
     thresholds: z
       .object({
-        minClosedTrades: z.number().int().min(1).max(10000).default(10),
+        minClosedTrades: z.number().int().min(1).max(10000).default(30),
         maxDrawdownPct: decimal.refine((v) => Number(v) <= 100).default("20"),
         minExcessReturnPct: z
           .string()
           .regex(/^-?\d+(\.\d+)?$/)
           .default("0"),
         stressMultiplier: z.number().min(1).max(10).default(2),
+        /** Frozen on new protocols; omitted on legacy archives so hashes stay stable. */
+        minHoldoutDailyReturns: z.number().int().min(1).max(3650).optional(),
       })
       .strict()
       .default(() => ({
-        minClosedTrades: 10,
+        minClosedTrades: 30,
         maxDrawdownPct: "20",
         minExcessReturnPct: "0",
         stressMultiplier: 2,
       })),
+    selectionBias: z
+      .union([
+        z.literal(false),
+        z
+          .object({
+            version: z.literal(1),
+            minDsr: z.number().min(0.5).max(0.999).default(0.95),
+          })
+          .strict(),
+      ])
+      .optional(),
     config: configInput.default(() => configInput.parse({})),
     resumeOnRestart: z.boolean().default(false),
   })
@@ -223,11 +236,6 @@ export const projectInput = z
       ctx.addIssue({
         code: "custom",
         message: "候选的市场与周期必须与研究协议一致",
-      });
-    if (p.search && p.robustness)
-      ctx.addIssue({
-        code: "custom",
-        message: "搜索型协议暂不能与稳健性协议同时启用，请分别建立委托",
       });
     const required =
       minimumExperiments(p.candidates?.length ?? 2, p.robustness) +
@@ -330,6 +338,8 @@ export interface SearchCheck {
   psr: number | null;
   dsr: number | null;
   minDsr: number;
+  pbo?: number | null;
+  realityCheckP?: number | null;
   /** Present only when the protocol asked for walk-forward and the selected candidate was searched. */
   walkForward?: {
     minEfficiency: number;
@@ -546,6 +556,24 @@ export const nextAction = z.discriminatedUnion("action", [
     })
     .strict(),
 ]);
+export function needsSelectionBias(p: ResearchProject) {
+  const initial = p.protocol.candidates?.length ?? 2;
+  const appended = p.candidates.filter((c) => !c.searchId);
+  return !!(
+    p.protocol.search ||
+    p.protocol.selectionBias ||
+    appended.length > initial ||
+    appended.some((c) => c.parentId)
+  );
+}
+export function visibleExperiments(p: ResearchProject) {
+  if (p.selectionHash) return p.experiments;
+  return p.experiments.map((e) =>
+    ["holdout", "stress"].includes(e.phase)
+      ? { ...e, metrics: undefined, evaluation: undefined }
+      : e,
+  );
+}
 export function defaultCandidates(
   p: Pick<ProjectInput, "symbols" | "interval">,
 ) {

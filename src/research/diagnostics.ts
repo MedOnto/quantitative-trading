@@ -168,15 +168,19 @@ export function buildDiagnostics(
           ? {
               parameter:
                 definition.conditions &&
-                p.protocol.robustness?.parameterVersion === 2
+                (p.protocol.robustness?.parameterVersion ?? 1) !== 1
                   ? `conditions.entry[0].period=${definition.conditions.entry[0]!.period}（${definition.conditions.entry[0]!.indicator}，factor=${definition.conditions.entry[0]!.factor}）`
                   : definition.template === "sma_cross"
-                    ? `slow=${definition.slow}`
+                    ? p.protocol.robustness?.parameterVersion === 3
+                      ? `fast=${definition.fast},slow=${definition.slow}`
+                      : `slow=${definition.slow}`
                     : definition.template === "expr"
                       ? `entry=${definition.rules!.entry}`
                       : definition.template === "rotation"
                         ? `score=${definition.rotation!.score}`
-                        : `entryPeriod=${definition.entryPeriod}`,
+                        : p.protocol.robustness?.parameterVersion === 3
+                          ? `entryPeriod=${definition.entryPeriod},exitPeriod=${definition.exitPeriod}`
+                          : `entryPeriod=${definition.entryPeriod}`,
             }
           : {}),
         returnPct: m.returnPct,

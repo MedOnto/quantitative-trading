@@ -138,7 +138,7 @@ export class Research {
       rules,
       ruleAsOf: at(),
       provenance: { version: 1, provider: source, retrievedAt: Date.now() },
-      quality: { gaps: gaps.gaps, duplicates: 0, valid: true },
+      quality: { gaps: gaps.gaps, duplicates: 0, valid: gaps.missing === 0 },
       synthetic: syntheticFlag,
     };
     this.store.put("dataset", record.id, record);
@@ -647,8 +647,9 @@ export class Research {
                   strategy: strategy.definitionHash,
                   config: strategy.approvedConfigHash,
                 }),
+                observation: "validated" as const,
               }
-            : {}),
+            : { observation: "unvalidated" as const }),
         };
       this.store.put("account", account.id, account);
       return account;

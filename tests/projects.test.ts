@@ -23,6 +23,7 @@ import {
   parameterNeighbors,
 } from "../src/domain/robustness.js";
 import { researchConclusion } from "../src/research/evaluation.js";
+import { projectInput } from "../src/domain/project.js";
 
 const flush = () => new Promise<void>((r) => setImmediate(r));
 function fixture(real = false) {
@@ -51,9 +52,11 @@ function fixture(real = false) {
     mode: "protocol",
     thresholds: {
       minClosedTrades: 1,
+      minHoldoutDailyReturns: 1,
       maxDrawdownPct: "100",
       minExcessReturnPct: "-10000",
     },
+    selectionBias: false,
   };
   const create = (extra: Record<string, unknown> = {}) =>
     service.create({ ...input, ...extra }, "source-session");
@@ -112,7 +115,7 @@ test("authorized research autonomously completes six experiments with frozen sel
     assert.equal(completed.status, "completed", completed.error);
     assert.equal(completed.experiments.length, 6);
     assert.equal(completed.budgetUsed.experiments, 6);
-    assert.equal(completed.report!.facts.length, 48);
+    assert.equal(completed.report!.facts.length, 51);
     assert.equal(completed.report!.conclusion, "inconclusive");
     assert.equal(completed.report!.synthetic, true);
     assert.match(completed.report!.markdown, /未使用模型规划/);
@@ -681,11 +684,11 @@ test("legacy report bodies retain their original identity rather than being rege
 test("robust research executes budgeted scenarios, immutable parameter neighbors and chronological rolling windows before revealing holdout", async () => {
   const f = fixture();
   try {
-    const p = f.create({ robustness: {}, budget: { experiments: 20 } });
+    const p = f.create({ robustness: {}, budget: { experiments: 24 } });
     f.start(p);
     const done = await f.drive(p.id);
     assert.equal(done.status, "completed", done.error);
-    assert.equal(done.budgetUsed.experiments, 20);
+    assert.equal(done.budgetUsed.experiments, 22);
     assert.equal(
       done.experiments.filter((e) => e.phase === "cost_sensitivity").length,
       3,
@@ -693,7 +696,7 @@ test("robust research executes budgeted scenarios, immutable parameter neighbors
     assert.equal(
       done.experiments.filter((e) => e.phase === "parameter_sensitivity")
         .length,
-      2,
+      4,
     );
     assert.equal(
       done.experiments.filter((e) => e.phase === "walk_train").length,
@@ -721,7 +724,7 @@ test("robust research executes budgeted scenarios, immutable parameter neighbors
     assert.ok(
       events.filter(
         (e, i) => i < holdoutIndex && e.type === "experiment_complete",
-      ).length >= 18,
+      ).length >= 20,
     );
     const selected = done.candidates.find(
       (c) => c.id === done.selectedCandidateId,
@@ -836,7 +839,7 @@ test("robust report backups recompute diagnostic evidence and reject altered win
   );
   empty.closed = true;
   try {
-    const p = f.create({ robustness: {}, budget: { experiments: 20 } });
+    const p = f.create({ robustness: {}, budget: { experiments: 24 } });
     f.start(p);
     const done = await f.drive(p.id);
     assert.equal(done.status, "completed", done.error);
@@ -885,7 +888,7 @@ test("robust report backups recompute diagnostic evidence and reject altered win
           submissionId: "bad-conclusion",
           backup: rehash(conclusion),
         }),
-      /稳健性报告结论与冻结协议不一致/,
+      /报告结论与冻结协议不一致/,
     );
     const restored = restoreBackup(empty, {
       submissionId: "robust-restore",
@@ -906,7 +909,7 @@ test("robust report backups recompute diagnostic evidence and reject altered win
 test("robustness is explicit, has adequate reserved budget, and integer parameter boundaries do not create duplicate evidence", async () => {
   const f = fixture();
   try {
-    assert.throws(() => f.create({ robustness: {} }), /至少需要 20 个实验/);
+    assert.throws(() => f.create({ robustness: {} }), /至少需要 22 个实验/);
     assert.throws(
       () =>
         f.create({
@@ -973,6 +976,173 @@ test("diagnostic failure consumes budget and cancellation fences a pending rolli
     await flush();
     assert.equal(f.read(p.id).status, "cancelled");
     assert.equal(f.read(p.id).holdoutRevealedAt, null);
+  } finally {
+    await f.close();
+  }
+});
+test("product defaults keep a 180-bar sample from becoming supported and hide holdout until selection", async () => {
+  const f = fixture(true);
+  try {
+    const ds = f.r.saveDataset(
+      "short",
+      "BTCUSDT",
+      "1h",
+      "controlled-test-fixture",
+      synthetic("BTCUSDT", "1h", 180),
+      false,
+    );
+    const drafted = f.service.create(
+      {
+        submissionId: "short-default",
+        name: "短样本默认门槛",
+        objective: "核对默认验收不能把短样本写成支持",
+        symbols: [ds.symbol],
+        interval: ds.interval,
+        from: ds.from,
+        to: ds.to,
+        datasetIds: [ds.id],
+        mode: "protocol",
+      },
+      "source-session",
+    );
+    assert.equal(drafted.protocol.thresholds.minClosedTrades, 30);
+    assert.equal(drafted.protocol.thresholds.minHoldoutDailyReturns, 30);
+    assert.ok(drafted.protocol.selectionBias);
+    f.start(drafted);
+    const done = await f.drive(drafted.id);
+    assert.notEqual(done.report!.conclusion, "supported");
+    const hidden = f.create();
+    hidden.experiments.push({
+      id: "holdout-hidden",
+      candidateId: hidden.candidates[0]!.id,
+      phase: "holdout",
+      runId: "missing",
+      status: "completed",
+      from: hidden.ranges.holdout.from,
+      to: hidden.ranges.holdout.to,
+      reason: "fixture",
+      createdAt: hidden.createdAt,
+      metrics: {
+        returnPct: "12",
+        maxDrawdownPct: "1",
+        closedTrades: 9,
+        fees: "0",
+        slippage: "0",
+        sharpe: 1,
+        exposurePct: "10",
+      } as never,
+    });
+    f.r.store.put("project", hidden.id, hidden);
+    const view = f.service.read({ id: hidden.id });
+    assert.equal(
+      view.project.experiments.find((e) => e.id === "holdout-hidden")?.metrics,
+      undefined,
+    );
+  } finally {
+    await f.close();
+  }
+});
+test("tampered default report conclusion fails verification and restore", async () => {
+  const f = fixture();
+  const empty = new Research(
+    mkdtempSync(join(tmpdir(), "quant-default-restore-")),
+  );
+  empty.closed = true;
+  try {
+    const p = f.create();
+    f.start(p);
+    const done = await f.drive(p.id);
+    assert.equal(done.report!.conclusion, "inconclusive");
+    const forged = structuredClone(done);
+    forged.report!.conclusion = "supported";
+    const { hash: _old, ...body } = forged.report!;
+    forged.report!.hash = hash(body);
+    f.r.store.put("project", p.id, forged);
+    assert.throws(() => f.service.verifyReport(p.id), /结论|协议/);
+    const backup = exportBackup(f.r);
+    assert.throws(
+      () => restoreBackup(empty, { submissionId: "bad-default", backup }),
+      /结论|协议/,
+    );
+  } finally {
+    await f.close();
+    await empty.close();
+    rmSync(empty.directory, { recursive: true, force: true });
+  }
+});
+test("search and robustness can be enabled together", () => {
+  const parsed = projectInput.safeParse({
+    submissionId: "both",
+    name: "叠加协议",
+    objective: "同时启用搜索与稳健性",
+    symbols: ["BTCUSDT"],
+    interval: "1h",
+    from: Date.UTC(2025, 0, 1),
+    to: Date.UTC(2025, 0, 1) + 4319 * 3600000,
+    search: { version: 2 },
+    robustness: {},
+    budget: { experiments: 48 },
+  });
+  assert.equal(parsed.success, true);
+});
+test("manual paper accounts are marked unvalidated", async () => {
+  const f = fixture();
+  try {
+    const drafted = f.r.draft(
+      {
+        submissionId: "draft-manual",
+        expectedRevision: 0,
+        name: "手工均线",
+        definition: {
+          template: "sma_cross",
+          symbols: ["BTCUSDT"],
+          interval: "1h",
+          fast: 20,
+          slow: 60,
+        },
+      },
+      "user",
+    );
+    const published = f.r.publish({
+      submissionId: "publish-manual",
+      id: drafted.id,
+      expectedRevision: drafted.revision,
+    });
+    const account = f.r.accountCreate({
+      submissionId: "manual-account",
+      name: "手工观察",
+      strategyId: published.id,
+      config: { initialCash: "10000" },
+    });
+    assert.equal(account.observation, "unvalidated");
+  } finally {
+    await f.close();
+  }
+});
+test("gapped snapshots can be saved but cannot start a research project", async () => {
+  const f = fixture();
+  try {
+    const bars = synthetic("BTCUSDT", "1h", 500).filter((_, i) => i !== 120);
+    const ds = f.r.saveDataset(
+      "带缺口快照",
+      "BTCUSDT",
+      "1h",
+      "controlled-test-fixture",
+      bars,
+      false,
+    );
+    assert.equal(ds.quality.valid, false);
+    assert.equal(ds.quality.gaps, 1);
+    assert.throws(
+      () =>
+        f.create({
+          submissionId: "gapped",
+          datasetIds: [ds.id],
+          from: ds.from,
+          to: ds.to,
+        }),
+      /连续|DATA_GAP/,
+    );
   } finally {
     await f.close();
   }

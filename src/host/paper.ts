@@ -21,6 +21,7 @@ import { barSchema, fail, id } from "../domain/schemas.js";
 import { ENGINE_VERSION } from "../engine/backtest.js";
 import { Research } from "./research.js";
 import { observationEvent, observationMarket } from "./observation.js";
+export const PROTECT_INTERVAL_MS = 10000;
 interface Runtime {
   socket: WebSocket | null;
   controller: AbortController;
@@ -29,6 +30,7 @@ interface Runtime {
   generation: number;
   busy: boolean;
   retries: number;
+  quoteFailures: number;
   connected: boolean;
   lastMessage: number;
   queue: {
@@ -171,7 +173,9 @@ export class Paper {
           a.status = "running";
           a.generation++;
           a.revision++;
-          a.error = "正在连接公共行情，尚未开始观察";
+          a.protectIntervalMs = PROTECT_INTERVAL_MS;
+          a.error =
+            "正在连接公共行情，尚未开始观察。模拟盘按收盘后报价成交，保护退出约每 10 秒采样；回测则在下一根开盘成交。";
           observationEvent(
             this.store,
             a,
@@ -269,6 +273,7 @@ export class Paper {
     }
     return {
       ...a,
+      protectIntervalMs: a.protectIntervalMs ?? PROTECT_INTERVAL_MS,
       ...(error ? { status: "failed" as const, error } : {}),
       state: {
         ...a.state,
@@ -299,6 +304,7 @@ export class Paper {
       generation: a.generation,
       busy: false,
       retries: 0,
+      quoteFailures: 0,
       connected: false,
       lastMessage: Date.now(),
       queue: [],
@@ -389,7 +395,7 @@ export class Paper {
       }
       if (r.connected && Date.now() - r.lastMessage > 60000) r.socket?.close();
       void this.protect(a.id, r);
-    }, 10000);
+    }, PROTECT_INTERVAL_MS);
     connect();
   }
   private valid(id: string, r: Runtime): Account | null {
@@ -482,6 +488,7 @@ export class Paper {
         order.signalAt = bar.time + step;
         try {
           const q = await this.market.quote(bar.symbol, r.controller.signal);
+          r.quoteFailures = 0;
           if (
             q.observedAt < order.signalAt ||
             Date.now() - order.signalAt > 60000
@@ -525,8 +532,12 @@ export class Paper {
             a.lastQuoteAt[bar.symbol] = q.observedAt;
           }
         } catch (e) {
-          delete a.state.pending[bar.symbol];
+          r.quoteFailures++;
           a.error = e instanceof Error ? e.message : String(e);
+          if (r.quoteFailures >= 3) {
+            this.fault(id, r, `报价连续失败，已暂停：${a.error}`);
+            return;
+          }
         }
       }
       if (!this.valid(id, r)) return;
@@ -608,11 +619,11 @@ export class Paper {
           observationMarket(this.store, a.id, "quote", quoteObservedAt);
       });
     } catch (e) {
-      const a = this.valid(id, r);
-      if (a) {
-        a.error = e instanceof Error ? e.message : String(e);
-        this.store.put("account", a.id, a);
-      }
+      this.fault(
+        id,
+        r,
+        `保护报价失败，已暂停：${e instanceof Error ? e.message : String(e)}`,
+      );
     } finally {
       r.busy = false;
       this.drain(id, r);

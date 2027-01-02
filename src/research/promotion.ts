@@ -49,6 +49,8 @@ export function makePromotionPreview(
     blockers.push("旧条件策略的参数邻域未检验实际条件，请按新版协议重新研究");
   if (!engineAligned)
     blockers.push("研究包含不同或旧执行引擎的实验，请按当前版本建立后续研究");
+  if (target.definition.template === "rotation")
+    blockers.push("轮动策略暂不支持模拟盘，不能从研究报告晋级");
   if (source) {
     if (source.status === "running")
       blockers.push("请先暂停或停止原账户，核对最新状态后再确认替换");

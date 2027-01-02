@@ -104,7 +104,7 @@ export default class QuantService extends Service {
         shortSelling: false,
         perpetuals: false,
         fundingRates: false,
-        data: { storage: "json", monthlyArchives: true, gapPolicy: GAP_POLICY },
+        data: { storage: "sqlite", monthlyArchives: true, gapPolicy: GAP_POLICY },
         analysis: {
           performanceReport: {
             templates: ["sma_cross", "breakout", "expr", "rotation"],
@@ -151,6 +151,27 @@ export default class QuantService extends Service {
       usesCurrentEngine: run.config.engineVersion === ENGINE_VERSION,
     };
     if (!run.result) return { ...run, ...engine };
+    if (run.projectId) {
+      const project = this.research.store.maybe<ResearchProject>(
+        "project",
+        run.projectId,
+      );
+      const experiment = project?.experiments.find((e) => e.runId === run.id);
+      if (
+        project &&
+        experiment &&
+        ["holdout", "stress"].includes(experiment.phase) &&
+        !project.selectionHash
+      )
+        return {
+          id: run.id,
+          status: run.status,
+          projectId: run.projectId,
+          experimentId: run.experimentId,
+          ...engine,
+          hidden: "最终候选冻结前不返回保留区间或压力测试指标",
+        };
+    }
     const { state, ...result } = run.result;
     return {
       ...run,

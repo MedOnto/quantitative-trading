@@ -169,7 +169,7 @@ export function ResearchWorkspace({
     [to, setTo] = useState(() => utc(end)),
     [experiments, setExperiments] = useState(12),
     [requests, setRequests] = useState(20),
-    [minTrades, setMinTrades] = useState(10),
+    [minTrades, setMinTrades] = useState(30),
     [drawdown, setDrawdown] = useState("20"),
     [excess, setExcess] = useState("0"),
     [cash, setCash] = useState("10000"),
@@ -358,9 +358,11 @@ export function ResearchWorkspace({
       minTrades,
       maxBars: inheritedBudget?.maxBars ?? 100000,
       ...(robustness ? { robustness } : {}),
-      search,
+      ...(search ? { search } : {}),
       candidateCount,
-      minDays: acceptance?.minDays,
+      ...(acceptance?.minDays !== undefined
+        ? { minDays: acceptance.minDays }
+        : {}),
     },
     datasets,
   );
@@ -697,14 +699,19 @@ export function ResearchWorkspace({
                         costMultipliers: [1.5, 2, 3],
                         parameterShiftPct: 20,
                         walkForwardFolds: 3,
-                        minPassRatePct: 50,
+                        minPassRatePct: 66.66,
                       }
                     : undefined;
                   setRobustness(next);
                   if (next) {
-                    setSearch(undefined);
                     setExperiments((n) =>
-                      Math.max(n, minimumExperiments(candidateCount, next)),
+                      Math.max(
+                        n,
+                        minimumExperiments(candidateCount, {
+                          ...next,
+                          parameterVersion: 3,
+                        }) + searchExperiments(candidateCount, search),
+                      ),
                     );
                   }
                 }}
@@ -773,6 +780,7 @@ export function ResearchWorkspace({
                     type="number"
                     min={1}
                     max={100}
+                    step="any"
                     value={robustness.minPassRatePct}
                     onChange={(e) =>
                       setRobustness({
@@ -806,9 +814,12 @@ export function ResearchWorkspace({
                     : undefined;
                   setSearch(next);
                   if (next) {
-                    setRobustness(undefined);
                     setExperiments((n) =>
-                      Math.max(n, minimumExperiments(candidateCount) + searchExperiments(candidateCount, next)),
+                      Math.max(
+                        n,
+                        minimumExperiments(candidateCount, robustness) +
+                          searchExperiments(candidateCount, next),
+                      ),
                     );
                   }
                 }}
@@ -817,7 +828,7 @@ export function ResearchWorkspace({
             </label>
             <p className="hint">
               每个单标的均线、突破或表达式候选在开发区间内比较多组参数，最优组合经精确引擎复核后作为新候选参与验证和最终检验。全部试验次数计入紧缩
-              Sharpe（DSR），只用最终保留区间的日收益判断是否达标。暂不能与稳健性研究同时启用；轮动、多标的和带高级止损的候选按原始参数评估。
+              Sharpe（DSR），并用 PBO 或 Reality Check 作为附加门槛，只用最终保留区间的日收益判断是否达标。可与稳健性研究同时启用；轮动、多标的和带高级止损的候选按原始参数评估。
             </p>
             {search && (
               <div className="grid">
@@ -1492,9 +1503,24 @@ export function ResearchWorkspace({
                             }[e.status]
                           }
                         </td>
-                        <td>{value(e.metrics?.returnPct)}</td>
-                        <td>{value(e.metrics?.maxDrawdownPct)}</td>
-                        <td>{value(e.metrics?.closedTrades)}</td>
+                        <td>
+                          {["holdout", "stress"].includes(e.phase) &&
+                          !p.selectionHash
+                            ? "冻结后揭示"
+                            : value(e.metrics?.returnPct)}
+                        </td>
+                        <td>
+                          {["holdout", "stress"].includes(e.phase) &&
+                          !p.selectionHash
+                            ? "—"
+                            : value(e.metrics?.maxDrawdownPct)}
+                        </td>
+                        <td>
+                          {["holdout", "stress"].includes(e.phase) &&
+                          !p.selectionHash
+                            ? "—"
+                            : value(e.metrics?.closedTrades)}
+                        </td>
                         <td>
                           {e.evaluation
                             ? {

@@ -1,5 +1,8 @@
 import { Service, type Context } from "@deepseek-ai/cordis";
-import { clientRequestSchema } from "@deepseek-ai/dsh-client-connection";
+import {
+  clientRequestSchema,
+  type HostConnectionHandle,
+} from "@deepseek-ai/dsh-client-connection";
 import { z } from "zod";
 import { id, parseError } from "../domain/schemas.js";
 import type {} from "./index.js";
@@ -52,9 +55,10 @@ export default class QuantRPC extends Service {
   static inject = ["connection", "quant"];
   constructor(ctx: Context) {
     super(ctx, "quantRPC");
+    const connection = ctx.connection as unknown as HostConnectionHandle;
     for (const action of ACTIONS)
       ctx.effect(() =>
-        ctx.connection.fetch.register({
+        connection.fetch.register({
           path: `/api/quant/${action}`,
           methods: ["POST"],
           requestBody: "buffered",

@@ -1,6 +1,6 @@
 import { hasExtendedRisk } from "../engine/core.js";
 import { INTERVAL_MS, type RunRecord, type Strategy } from "../domain/contracts.js";
-import { MIN_FORWARD_TEST_BARS, MIN_SEARCH_DAILY_RETURNS } from "../domain/project.js";
+import { MIN_FORWARD_TEST_BARS, MIN_SEARCH_DAILY_RETURNS, needsSelectionBias } from "../domain/project.js";
 import type {
   ProjectSearch,
   ResearchProject,
@@ -8,7 +8,7 @@ import type {
   SearchProtocol,
   SearchWalkForward,
 } from "../domain/project.js";
-import { expectedMaxSharpe, mean, probabilisticSharpe, sharpe, stdev, toReturns } from "./stats.js";
+import { expectedMaxSharpe, mean, pbo, probabilisticSharpe, realityCheck, sharpe, stdev, toReturns } from "./stats.js";
 import type { parameterSweep } from "./sweep.js";
 import type { walkForward } from "./walkforward.js";
 import { compile, periodsOf } from "../domain/dsl.js";
@@ -212,10 +212,24 @@ function dailyReturns(run: RunRecord) {
   return toReturns([...days.values()]);
 }
 
+function alignedMatrix(series: number[][]) {
+  const T = series.length ? Math.min(...series.map((s) => s.length)) : 0;
+  if (T < 1) return [];
+  return Array.from({ length: T }, (_, t) =>
+    series.map((s) => s[s.length - T + t]!),
+  );
+}
+
 /** Version 1 retains the frozen validation-plus-holdout calculation for old reports. */
 export function searchCheck(p: ResearchProject, runs: RunRecord[]): SearchCheck | undefined {
-  const protocol = p.protocol.search;
-  if (!protocol) return undefined;
+  if (!needsSelectionBias(p)) return undefined;
+  const protocol = p.protocol.search ?? {
+    version: 2 as const,
+    minDsr:
+      p.protocol.selectionBias && typeof p.protocol.selectionBias === "object"
+        ? p.protocol.selectionBias.minDsr
+        : 0.95,
+  };
   const legacy = protocol.version === 1;
   const completed = (candidateId: string | null, phase: string) => {
     const e = p.experiments.find(
@@ -278,20 +292,51 @@ export function searchCheck(p: ResearchProject, runs: RunRecord[]): SearchCheck 
   const benchmark = expectedMaxSharpe(trials, variance),
     dsr = probabilisticSharpe(returns, benchmark);
   if (!Number.isFinite(dsr)) return insufficient("收益序列无法计算紧缩 Sharpe");
-  const dsrPass = dsr >= protocol.minDsr,
-    pass = dsrPass && (wf?.verdict ?? "pass") === "pass";
+  const dsrPass = dsr >= protocol.minDsr;
+  let pboValue: number | null = null,
+    realityP: number | null = null,
+    extraPass = true,
+    extraReason = "";
+  if (p.protocol.search) {
+    const matrix = alignedMatrix(
+      p.candidates
+        .map((c) => completed(c.id, "development"))
+        .filter((run): run is RunRecord => !!run)
+        .map((run) => dailyReturns(run)),
+    );
+    const pboResult = matrix[0] && matrix[0].length >= 2 ? pbo(matrix) : null;
+    const rc = matrix.length >= 10 ? realityCheck(matrix, { seed: p.protocol.search.seed }) : null;
+    pboValue = pboResult?.pbo ?? null;
+    realityP = rc?.pValue ?? null;
+    if (pboResult == null && rc == null) {
+      extraPass = false;
+      extraReason = "搜索协议需要 PBO 或 Reality Check，当前样本无法计算";
+    } else {
+      const pboOk = pboResult != null && pboResult.pbo <= 0.5;
+      const rcOk = rc != null && rc.pValue <= 0.05;
+      extraPass = pboOk || rcOk;
+      extraReason = extraPass
+        ? `选择偏差附加检验通过${pboOk ? `（PBO ${pboResult!.pbo}）` : ""}${rcOk ? `（Reality Check p=${rc!.pValue}）` : ""}`
+        : `选择偏差附加检验未通过${pboResult ? `（PBO ${pboResult.pbo}）` : ""}${rc ? `（Reality Check p=${rc.pValue}）` : ""}`;
+    }
+  }
+  const pass = dsrPass && extraPass && (wf?.verdict ?? "pass") === "pass";
   return {
     ...base,
     observedSharpe: finite(sharpe(returns)),
     benchmarkSharpe: finite(benchmark),
     psr: finite(probabilisticSharpe(returns, 0)),
     dsr: finite(dsr),
+    pbo: pboValue,
+    realityCheckP: realityP,
     verdict: pass ? "pass" : "insufficient",
     reason: !dsrPass
       ? `计入 ${trials} 次试验后，样本外紧缩 Sharpe 低于协议门槛 ${protocol.minDsr}，不能排除选择偏差${wf && wf.verdict !== "pass" ? `；${wf.reason}` : ""}`
-      : wf && wf.verdict !== "pass"
-        ? `紧缩 Sharpe 达到门槛 ${protocol.minDsr}，但${wf.reason}`
-        : `计入 ${trials} 次试验后，样本外紧缩 Sharpe 达到协议门槛 ${protocol.minDsr}${wf ? `；${wf.reason}` : ""}`,
+      : !extraPass
+        ? extraReason
+        : wf && wf.verdict !== "pass"
+          ? `紧缩 Sharpe 达到门槛 ${protocol.minDsr}，但${wf.reason}`
+          : `计入 ${trials} 次试验后，样本外紧缩 Sharpe 达到协议门槛 ${protocol.minDsr}${extraReason ? `；${extraReason}` : ""}${wf ? `；${wf.reason}` : ""}`,
   };
 }
 

@@ -1,6 +1,6 @@
 import { claimTemplate } from "../research/claims.js";
 import { z } from "zod";
-import { hash } from "../adapters/market.js";
+import { gapReport, hash } from "../adapters/market.js";
 import { D } from "../engine/core.js";
 import { ENGINE_VERSION } from "../engine/backtest.js";
 import {
@@ -21,11 +21,13 @@ import {
 import {
   checkSearchWindows,
   defaultCandidates,
+  needsSelectionBias,
   nextAction,
   projectControl,
   projectInput,
   splitResearchRanges,
   terminal,
+  visibleExperiments,
   type EvidenceRef,
   type ModelDispatch,
   type Phase,
@@ -256,7 +258,7 @@ export class ProjectService {
     if (x.robustness)
       x.robustness = robustnessInput.parse({
         ...x.robustness,
-        parameterVersion: 2,
+        parameterVersion: 3,
       });
     if (x.simulationSource) {
       const source = loadSimulationReview(
@@ -279,11 +281,32 @@ export class ProjectService {
         const { submissionId, name, objective, ...protocol } = x;
         const step = INTERVAL_MS[x.interval],
           ranges = splitResearchRanges(x.from, x.to, step);
+        protocol.thresholds = {
+          ...protocol.thresholds,
+          minHoldoutDailyReturns:
+            protocol.thresholds.minHoldoutDailyReturns ?? 30,
+        };
+        const candidateCount = x.candidates?.length ?? 2;
+        if (protocol.selectionBias === false) delete protocol.selectionBias;
+        else if (!protocol.selectionBias && candidateCount > 1)
+          protocol.selectionBias = { version: 1, minDsr: 0.95 };
         if (protocol.search) {
           const reason = checkSearchWindows(ranges, step, protocol.search);
           if (reason) fail("SEARCH_RANGE", reason);
           protocol.search = { ...protocol.search, version: 2 };
         }
+        const frozen = projectInput.parse({
+          ...protocol,
+          submissionId,
+          name,
+          objective,
+        });
+        const protocolFrozen = (({
+          submissionId: _s,
+          name: _n,
+          objective: _o,
+          ...rest
+        }) => rest)(frozen);
         const p: ResearchProject = {
           id: uid(),
           revision: 0,
@@ -294,8 +317,8 @@ export class ProjectService {
           executionSessionId: `qr-${uid()}`,
           status: "draft",
           stage: x.mode === "agent" ? "planning" : "data",
-          protocol,
-          protocolHash: hash(protocol),
+          protocol: protocolFrozen,
+          protocolHash: hash(protocolFrozen),
           ranges,
           candidates: [],
           experiments: [],
@@ -380,8 +403,7 @@ export class ProjectService {
           !p.protocol.symbols.includes(d.symbol) ||
           d.interval !== p.protocol.interval ||
           d.from > p.protocol.from ||
-          d.to < p.protocol.to ||
-          !d.quality.valid,
+          d.to < p.protocol.to,
       )
     )
       fail(
@@ -390,6 +412,16 @@ export class ProjectService {
       );
     if (complete && ds.length !== p.protocol.symbols.length)
       fail("DATASET_MISMATCH", "每个交易对都需要完整数据");
+    for (const d of ds) {
+      const bars = this.research
+        .bars(d)
+        .filter((b) => b.time >= p.protocol.from && b.time <= p.protocol.to);
+      if (gapReport(bars, d.interval).missing)
+        fail(
+          "DATA_GAP",
+          "研究区间必须连续；快照可以保存少量缺口，但不能用于委托评估",
+        );
+    }
     return ds;
   }
   control(input: unknown) {
@@ -594,10 +626,28 @@ export class ProjectService {
       return;
     }
     if (p.stage === "selection") {
+      const passed = rankCandidates(p).filter((c) =>
+        p.experiments.some(
+          (e) =>
+            e.candidateId === c.id &&
+            e.phase === "validation" &&
+            e.evaluation?.verdict === "pass",
+        ),
+      );
+      if (!passed.length) {
+        p.selectedCandidateId = null;
+        p.stage = "report";
+        p.status = "ready";
+        p.reason = "没有候选通过验证门槛，最终保留区间未揭示";
+        this.save(p, "selection_skipped");
+        return;
+      }
       if (p.protocol.mode === "protocol") {
-        const best = rankCandidates(p)[0];
-        if (!best) fail("NO_CANDIDATE", "没有可核对的候选实验");
-        this.select(p, best.id, "按冻结规则排序：验证门槛、验证收益、候选身份");
+        this.select(
+          p,
+          passed[0]!.id,
+          "按冻结规则排序：验证门槛、验证收益、候选身份",
+        );
       } else this.dispatch(p, "selection");
       return;
     }
@@ -1133,6 +1183,15 @@ export class ProjectService {
       )
     )
       fail("CANDIDATE_NOT_READY", "候选需要完整开发和验证结果");
+    if (
+      !p.experiments.some(
+        (e) =>
+          e.candidateId === c.id &&
+          e.phase === "validation" &&
+          e.evaluation?.verdict === "pass",
+      )
+    )
+      fail("VALIDATION_GATE", "验证未通过的候选不能冻结，也不能消耗保留区间");
     p.selectedCandidateId = c.id;
     p.selectionHash = hash({
       protocol: p.protocolHash,
@@ -1501,7 +1560,7 @@ export class ProjectService {
       ranges: p.ranges,
       protocolHash: p.protocolHash,
       candidates: p.candidates,
-      experiments: p.experiments,
+      experiments: visibleExperiments(p),
       budgetUsed: p.budgetUsed,
       reason: p.reason,
       error: p.error,
@@ -1541,28 +1600,7 @@ export class ProjectService {
       for (const ref of p.report.facts.filter((f) => f.runId === run.id))
         verifyEvidence(ref, run, false);
     }
-    if (p.protocol.acceptance) {
-      const facts = this.facts(p),
-        synthetic = this.validateDatasets(p, true).some((d) => d.synthetic);
-      if (
-        hash(p.protocol) !== p.protocolHash ||
-        !isDeepStrictEqual(p.report.facts, facts) ||
-        !isDeepStrictEqual(p.report.analyses, p.analyses) ||
-        p.report.conclusion !== researchConclusion(p, synthetic) ||
-        p.report.synthetic !== synthetic
-      )
-        fail("ACCEPTANCE_REPORT", "明确目标报告与协议或事实不一致");
-      for (const a of p.analyses) {
-        if (a.kind === "interpretation" && !a.claims)
-          fail("CLAIM_MISSING", "事实解释缺少可核对判断");
-        const template = a.claims
-          ? claimTemplate(a.claims, facts, a.evidenceIds)
-          : (a.template ?? a.text);
-        if (renderAnalysis(template, facts, a.evidenceIds) !== a.text)
-          fail("CLAIM_FALSE", "报告解释与证据不一致");
-      }
-    }
-    if (p.protocol.search) {
+    if (p.protocol.search || needsSelectionBias(p)) {
       const synthetic = this.validateDatasets(p, true).some((d) => d.synthetic),
         check = searchCheck(
           p,
@@ -1570,13 +1608,37 @@ export class ProjectService {
         );
       if (
         !isDeepStrictEqual(p.searchCheck, check) ||
-        !isDeepStrictEqual(p.report.search?.check, check) ||
-        !isDeepStrictEqual(p.report.search?.searches, p.searches ?? []) ||
+        (p.protocol.search &&
+          (!isDeepStrictEqual(p.report.search?.check, check) ||
+            !isDeepStrictEqual(p.report.search?.searches, p.searches ?? []))) ||
         p.report.synthetic !== synthetic ||
         p.report.conclusion !== researchConclusion(p, synthetic) ||
         p.report.selectedCandidateId !== p.selectedCandidateId
       )
         fail("SEARCH_REPORT", "搜索型报告的选择偏差检验与真实实验不一致");
+    }
+    {
+      const facts = this.facts(p),
+        synthetic = this.validateDatasets(p, true).some((d) => d.synthetic);
+      if (
+        hash(p.protocol) !== p.protocolHash ||
+        !isDeepStrictEqual(p.report.facts, facts) ||
+        !isDeepStrictEqual(p.report.analyses, p.analyses) ||
+        p.report.conclusion !== researchConclusion(p, synthetic) ||
+        p.report.selectedCandidateId !== p.selectedCandidateId ||
+        p.report.synthetic !== synthetic
+      )
+        fail("REPORT_CONCLUSION", "报告结论、候选或事实与冻结协议不一致");
+      if (p.protocol.acceptance)
+        for (const a of p.analyses) {
+          if (a.kind === "interpretation" && !a.claims)
+            fail("CLAIM_MISSING", "事实解释缺少可核对判断");
+          const template = a.claims
+            ? claimTemplate(a.claims, facts, a.evidenceIds)
+            : (a.template ?? a.text);
+          if (renderAnalysis(template, facts, a.evidenceIds) !== a.text)
+            fail("CLAIM_FALSE", "报告解释与证据不一致");
+        }
     }
     if (p.protocol.robustness) {
       const synthetic = this.validateDatasets(p, true).some((d) => d.synthetic);
@@ -1610,11 +1672,22 @@ export class ProjectService {
     return p;
   }
   private complete(p: ResearchProject) {
-    if (
-      !p.selectionHash ||
-      !["holdout", "stress"].every((phase) =>
+    if (p.selectionHash) {
+      if (
+        !["holdout", "stress"].every((phase) =>
+          p.experiments.some(
+            (e) => e.phase === phase && e.status === "completed",
+          ),
+        )
+      )
+        fail("DELIVERABLE_INCOMPLETE", "最终验证未完成，不能交付研究");
+    } else if (
+      p.candidates.some((c) =>
         p.experiments.some(
-          (e) => e.phase === phase && e.status === "completed",
+          (e) =>
+            e.candidateId === c.id &&
+            e.phase === "validation" &&
+            e.evaluation?.verdict === "pass",
         ),
       )
     )
@@ -1622,12 +1695,13 @@ export class ProjectService {
     const runs = p.experiments.map((e) =>
       this.store.get<RunRecord>("run", e.runId),
     );
-    verifyDiagnosticRuns(
-      p,
-      runs,
-      this.store.list<StrategyRecord>("strategy"),
-      true,
-    );
+    if (p.selectionHash)
+      verifyDiagnosticRuns(
+        p,
+        runs,
+        this.store.list<StrategyRecord>("strategy"),
+        true,
+      );
     const facts = this.facts(p);
     for (const exp of p.experiments.filter((e) => e.status === "completed")) {
       const run = this.store.get<RunRecord>("run", exp.runId);
@@ -1741,8 +1815,9 @@ export class ProjectService {
             status: "failed" as const,
             reason: this.fault,
             error: this.fault,
+            experiments: visibleExperiments(p),
           }
-        : p,
+        : { ...p, experiments: visibleExperiments(p) },
       events: this.store.events(p.id, x.after),
       evidence: this.facts(p),
       datasets: p.datasetIds.map((id) =>

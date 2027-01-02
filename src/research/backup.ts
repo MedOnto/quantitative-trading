@@ -339,7 +339,12 @@ export function validateProjects(
     }
     if (p.candidates.some((c) => c.searchId && !p.searches?.some((s) => s.id === c.searchId)))
       fail("BROKEN_REFERENCE", "搜索最优候选缺少来源记录");
-    verifyDiagnosticRuns(p, runs, strategies, p.status === "completed");
+    verifyDiagnosticRuns(
+      p,
+      runs,
+      strategies,
+      p.status === "completed" && !!p.selectionHash,
+    );
     if (v.report) {
       const report = z
         .object({
@@ -383,6 +388,7 @@ export function validateProjects(
       }
       if (
         p.protocol.robustness &&
+        p.selectedCandidateId &&
         !isDeepStrictEqual(report.diagnostics, buildDiagnostics(p, runs, facts))
       )
         fail("DIAGNOSTIC_REPORT", "报告稳健性结果与真实实验不一致");
@@ -396,7 +402,12 @@ export function validateProjects(
           fail("SEARCH_REPORT", "搜索型报告的选择偏差检验与真实实验不一致");
       } else if (report.search)
         fail("SEARCH_PROTOCOL", "报告包含未授权的参数搜索结果");
-      if (p.protocol.robustness || p.protocol.acceptance || p.protocol.search) {
+      else if (p.searchCheck) {
+        const check = searchCheck(p, runs);
+        if (!isDeepStrictEqual(p.searchCheck, check))
+          fail("SEARCH_REPORT", "选择偏差检验与真实实验不一致");
+      }
+      {
         const synthetic = datasets.some(
           (d) => p.datasetIds.includes(d.id) && d.synthetic,
         );
@@ -405,7 +416,7 @@ export function validateProjects(
           report.conclusion !== researchConclusion(p, synthetic) ||
           report.selectedCandidateId !== p.selectedCandidateId
         )
-          fail("DIAGNOSTIC_REPORT", "稳健性报告结论与冻结协议不一致");
+          fail("DIAGNOSTIC_REPORT", "报告结论与冻结协议不一致");
       }
       if (!p.protocol.robustness && report.diagnostics)
         fail("DIAGNOSTIC_PROTOCOL", "报告包含未授权的稳健性结果");

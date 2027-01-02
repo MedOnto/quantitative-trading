@@ -253,6 +253,8 @@ export function restoreBackup(r: Research, input: unknown) {
           generation: z.number().int(),
           createdAt: z.string(),
           approvalHash: z.string().optional(),
+          observation: z.enum(["validated", "unvalidated"]).optional(),
+          protectIntervalMs: z.number().int().positive().optional(),
         })
         .strict()
         .parse(v) as Account,

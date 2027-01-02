@@ -130,6 +130,13 @@ test("monthly archives: zip, checksum, microsecond timestamps and REST fallback"
       now: Date.UTC(2024, 5, 1),
     }).catch((e) => e);
     assert.match(String(bad), /校验失败/);
+    restCalls.length = 0;
+    const unverified = await download("BTCUSDT", "1h", from, to, undefined, undefined, {
+      fetchBinary: async (url) => (url.endsWith("CHECKSUM") ? null : fetchBinary(url)),
+      now: Date.UTC(2024, 5, 1),
+    });
+    assert.equal(unverified.length, (29 + 31) * 24);
+    assert.ok(restCalls.some((u) => Number(new URL(u).searchParams.get("startTime")) < Date.UTC(2024, 2, 1)));
   } finally {
     globalThis.fetch = realFetch;
   }

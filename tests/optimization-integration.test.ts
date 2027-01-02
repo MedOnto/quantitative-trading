@@ -6,8 +6,12 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import { Context } from "@deepseek-ai/cordis";
-import Tools, { type ToolExecutionInput } from "@deepseek-ai/dsh-tools";
+import Tools from "@deepseek-ai/dsh-tools";
+import type { ToolCallId } from "@deepseek-ai/dsh-llm";
+import * as NativeRegistry from "@deepseek-ai/dsh-tool-registry-native";
 import Prompt from "@deepseek-ai/dsh-system-prompt";
+import Projections from "@deepseek-ai/dsh-session-projection";
+import SessionData from "@deepseek-ai/dsh-session-data-persisted";
 import { createScope } from "@deepseek-ai/dsh-scope";
 import type { Agent } from "@deepseek-ai/dsh-agent";
 import QuantService from "../src/host/index.js";
@@ -20,10 +24,16 @@ import type { RunRecord } from "../src/domain/contracts.js";
 test("Harness tools expose current engine, idle counters, gaps and real P2 worker results without mutating runs", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "quant-optimizations-")),
     root = new Context();
+  const sessionData = root.plugin(SessionData);
+  await sessionData;
+  const projections = root.plugin(Projections);
+  await projections;
   const prompt = root.plugin(Prompt);
   await prompt;
   const tools = root.plugin(Tools);
   await tools;
+  const native = root.plugin(NativeRegistry);
+  await native;
   const service = root.plugin(QuantService, {
     dataDirectory: join(dir, "data"),
   });
@@ -59,13 +69,20 @@ test("Harness tools expose current engine, idle counters, gaps and real P2 worke
     args: unknown = {},
     signal = new AbortController().signal,
   ) =>
-    root.tools.execute({
-      name,
-      arguments: args,
-      callId: `q${++n}` as ToolExecutionInput["callId"],
-      agent,
-      signal,
-    });
+    root.tools
+      .execute({
+        calls: [
+          {
+            type: "tool-call",
+            id: `q${++n}` as ToolCallId,
+            name,
+            arguments: JSON.stringify(args),
+          },
+        ],
+        agent,
+        signal,
+      })
+      .then((batch) => batch.results[0]!.result);
   const call = async (name: string, args: unknown = {}) => {
     const result = await execute(name, args);
     assert.equal(result.isError, false, JSON.stringify(result));
@@ -288,16 +305,24 @@ test("Harness tools expose current engine, idle counters, gaps and real P2 worke
     assert.equal(tail.source, "cache");
     assert.equal(tail.symbols[0].symbol, "BNBUSDT");
     assert.equal(requests, 1);
+    const continuous = r.saveDataset(
+      "continuous fixture",
+      "BTCUSDT",
+      "1h",
+      "synthetic",
+      allBars,
+      true,
+    );
     const project = q.projects.create(
       {
         submissionId: "p",
         name: "budget",
         objective: "guard",
-        symbols: [ds.symbol],
-        interval: ds.interval,
-        from: ds.from,
-        to: ds.to,
-        datasetIds: [ds.id],
+        symbols: [continuous.symbol],
+        interval: continuous.interval,
+        from: continuous.from,
+        to: continuous.to,
+        datasetIds: [continuous.id],
       },
       agent.session.id,
     );
@@ -319,8 +344,11 @@ test("Harness tools expose current engine, idle counters, gaps and real P2 worke
     await fiber.dispose();
     await scope.dispose();
     await service.dispose();
+    await native.dispose();
     await tools.dispose();
     await prompt.dispose();
+    await projections.dispose();
+    await sessionData.dispose();
     rmSync(dir, { recursive: true, force: true });
   }
 });

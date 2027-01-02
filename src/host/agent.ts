@@ -5,6 +5,7 @@ import type {
   StreamChunk,
   TokenUsage,
 } from "@deepseek-ai/dsh-llm";
+import type {} from "@deepseek-ai/dsh-llm/types";
 import type { Agent, AgentHandle, AgentOptions } from "@deepseek-ai/dsh-agent";
 import type { SessionId, UserMessage } from "@deepseek-ai/dsh-session";
 import type {} from "@deepseek-ai/dsh-session-persistence";
@@ -22,7 +23,7 @@ import {
   dispatchUserPrompt,
 } from "../agent/dispatch-diagnosis.js";
 
-declare module "@deepseek-ai/dsh-llm" {
+declare module "@deepseek-ai/dsh-llm/types" {
   interface MessageSourceMap {
     "quant-research": {
       kind: "quant-research";
@@ -132,7 +133,6 @@ export class HarnessBridge implements AgentBridge {
       order: 100,
       text: PROMPT,
     });
-    scope.tools.presentAs("native");
     const allowed = [
       "qt_project_context",
       "qt_project_action",
@@ -218,7 +218,8 @@ export class HarnessBridge implements AgentBridge {
     });
     // A retry would be a new external billable attempt. Do not inherit an
     // unbounded host recovery policy inside a project with a fixed budget.
-    scope.on("agent/request-error", async () => undefined);
+    // `agent/request-finish` only retries when a listener returns `{ kind: "retry" }`.
+    scope.on("agent/request-finish", async (_payload, next) => next());
     scope.on("agent/error", ({ error }) => {
       const id = this.current.get(projectId);
       if (id && !this.disposed)
@@ -463,8 +464,9 @@ export function apply(ctx: Context) {
         ]
       : rest;
   });
-  ctx.on("workspace/session-stop", ({ sessionId }) => {
-    ctx.quant.projects.pauseForSession(sessionId);
+  ctx.on("workspace/session-stop", ({ sessionIds }) => {
+    for (const sessionId of sessionIds)
+      ctx.quant.projects.pauseForSession(sessionId);
   });
   ctx.effect(() => async () => {
     ctx.quant.projects.detachBridge(bridge);

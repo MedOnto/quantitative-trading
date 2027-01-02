@@ -116,7 +116,7 @@ export function ResearchLab({
     };
   }, [sessionId, runId]);
   return (
-    <details className="card">
+    <details className="card" id="research-lab">
       <summary>研究增强实验室</summary>
       <p>
         核对完整实验与数据身份后分析。组合是净值序列情景，同区间对账保留成交模型和初始仓位差异；结果中列明假设与限制。

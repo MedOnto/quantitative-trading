@@ -727,13 +727,36 @@ function compute(c: Ctx, n: Node): Float64Array {
   }
 }
 
-function truth(c: Ctx, n: Node, i: number): boolean {
+function ready(c: Ctx, n: Node, i: number): boolean {
   if (i < 0) return false;
+  switch (n.t) {
+    case "cmp":
+      return !Number.isNaN(c.series(n.a)[i]!) && !Number.isNaN(c.series(n.b)[i]!);
+    case "logic":
+      return ready(c, n.a, i) && ready(c, n.b, i);
+    case "not":
+      return ready(c, n.a, i);
+    case "call": {
+      const a = c.series(n.args[0]!);
+      if (n.fn === "rising" || n.fn === "falling") {
+        const p = (n.args[1] as { v: number }).v;
+        if (i - p < 0) return false;
+        for (let j = i - p; j <= i; j++) if (Number.isNaN(a[j]!)) return false;
+        return true;
+      }
+      if (i < 1) return false;
+      const b = c.series(n.args[1]!);
+      return ![a[i - 1]!, c.series(n.args[1]!)[i - 1]!, a[i]!, b[i]!].some(Number.isNaN);
+    }
+  }
+  return false;
+}
+function truth(c: Ctx, n: Node, i: number): boolean {
+  if (!ready(c, n, i)) return false;
   switch (n.t) {
     case "cmp": {
       const a = c.series(n.a)[i]!,
         b = c.series(n.b)[i]!;
-      if (Number.isNaN(a) || Number.isNaN(b)) return false;
       return n.op === "<" ? a < b : n.op === ">" ? a > b : n.op === "<=" ? a <= b : a >= b;
     }
     case "logic":
@@ -744,21 +767,18 @@ function truth(c: Ctx, n: Node, i: number): boolean {
       const a = c.series(n.args[0]!);
       if (n.fn === "rising" || n.fn === "falling") {
         const p = (n.args[1] as { v: number }).v;
-        if (i - p < 0) return false;
         for (let j = i - p + 1; j <= i; j++) {
           const x = a[j]!,
             y = a[j - 1]!;
-          if (Number.isNaN(x) || Number.isNaN(y) || (n.fn === "rising" ? !(x > y) : !(x < y))) return false;
+          if (n.fn === "rising" ? !(x > y) : !(x < y)) return false;
         }
         return true;
       }
       const b = c.series(n.args[1]!);
-      if (i < 1) return false;
       const a0 = a[i - 1]!,
         b0 = b[i - 1]!,
         a1 = a[i]!,
         b1 = b[i]!;
-      if ([a0, b0, a1, b1].some(Number.isNaN)) return false;
       return n.fn === "cross_above" ? a0 <= b0 && a1 > b1 : a0 >= b0 && a1 < b1;
     }
   }
@@ -828,19 +848,63 @@ export class ColumnEvaluator {
     return nodes.map((n) => flags(this.ctx, n));
   }
 }
+/** Readiness for every bar: NaN operands keep the condition unset. */
+function readyFlags(c: Ctx, n: Node): Uint8Array {
+  const L = c.L,
+    out = new Uint8Array(L);
+  switch (n.t) {
+    case "cmp": {
+      const a = c.series(n.a),
+        b = c.series(n.b);
+      for (let i = 0; i < L; i++)
+        out[i] = !Number.isNaN(a[i]!) && !Number.isNaN(b[i]!) ? 1 : 0;
+      return out;
+    }
+    case "logic": {
+      const a = readyFlags(c, n.a),
+        b = readyFlags(c, n.b);
+      for (let i = 0; i < L; i++) out[i] = a[i]! & b[i]!;
+      return out;
+    }
+    case "not":
+      return readyFlags(c, n.a);
+    case "call": {
+      const a = c.series(n.args[0]!);
+      if (n.fn === "rising" || n.fn === "falling") {
+        const p = (n.args[1] as { v: number }).v;
+        for (let i = p; i < L; i++) {
+          let ok = 1;
+          for (let j = i - p; j <= i; j++)
+            if (Number.isNaN(a[j]!)) {
+              ok = 0;
+              break;
+            }
+          out[i] = ok;
+        }
+        return out;
+      }
+      const b = c.series(n.args[1]!);
+      for (let i = 1; i < L; i++)
+        out[i] = [a[i - 1]!, b[i - 1]!, a[i]!, b[i]!].some(Number.isNaN) ? 0 : 1;
+      return out;
+    }
+  }
+  throw Error("不是条件表达式");
+}
 /** `truth` for every bar at once; must agree with it index by index. */
 function flags(c: Ctx, n: Node): Uint8Array {
   const L = c.L,
-    out = new Uint8Array(L);
+    out = new Uint8Array(L),
+    ready = readyFlags(c, n);
   switch (n.t) {
     case "cmp": {
       const a = c.series(n.a),
         b = c.series(n.b),
         op = n.op;
       for (let i = 0; i < L; i++) {
+        if (!ready[i]) continue;
         const x = a[i]!,
           y = b[i]!;
-        // Comparisons with NaN are false, as in `truth`.
         out[i] = (op === "<" ? x < y : op === ">" ? x > y : op === "<=" ? x <= y : x >= y) ? 1 : 0;
       }
       return out;
@@ -848,13 +912,13 @@ function flags(c: Ctx, n: Node): Uint8Array {
     case "logic": {
       const a = flags(c, n.a),
         b = flags(c, n.b);
-      if (n.op === "and") for (let i = 0; i < L; i++) out[i] = a[i]! & b[i]!;
-      else for (let i = 0; i < L; i++) out[i] = a[i]! | b[i]!;
+      if (n.op === "and") for (let i = 0; i < L; i++) out[i] = ready[i]! & a[i]! & b[i]!;
+      else for (let i = 0; i < L; i++) out[i] = ready[i]! & (a[i]! | b[i]!)!;
       return out;
     }
     case "not": {
       const a = flags(c, n.a);
-      for (let i = 0; i < L; i++) out[i] = a[i] ? 0 : 1;
+      for (let i = 0; i < L; i++) out[i] = ready[i] && !a[i] ? 1 : 0;
       return out;
     }
     case "call": {
@@ -866,14 +930,15 @@ function flags(c: Ctx, n: Node): Uint8Array {
         for (let i = 1; i < L; i++) {
           const x = a[i]!,
             y = a[i - 1]!;
-          run = (up ? x > y : x < y) ? run + 1 : 0;
-          out[i] = run >= p ? 1 : 0;
+          run = ready[i] && (up ? x > y : x < y) ? run + 1 : 0;
+          out[i] = ready[i] && run >= p ? 1 : 0;
         }
         return out;
       }
       const b = c.series(n.args[1]!),
         above = n.fn === "cross_above";
       for (let i = 1; i < L; i++) {
+        if (!ready[i]) continue;
         const a0 = a[i - 1]!,
           b0 = b[i - 1]!,
           a1 = a[i]!,

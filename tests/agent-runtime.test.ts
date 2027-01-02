@@ -6,9 +6,11 @@ import { tmpdir } from "node:os";
 import { Context } from "@deepseek-ai/cordis";
 import Agents from "@deepseek-ai/dsh-agent";
 import AgentLoop from "@deepseek-ai/dsh-agent-loop";
-import Sessions, { type SessionId } from "@deepseek-ai/dsh-session";
+import Sessions from "@deepseek-ai/dsh-session-store";
+import type { SessionId } from "@deepseek-ai/dsh-session";
 import Projections from "@deepseek-ai/dsh-session-projection";
 import * as Persistence from "@deepseek-ai/dsh-session-persistence-jsonl";
+import SessionData from "@deepseek-ai/dsh-session-data-persisted";
 import Llm, {
   LlmAdapter,
   type GenerateOptions,
@@ -16,6 +18,7 @@ import Llm, {
   type ToolCallId,
 } from "@deepseek-ai/dsh-llm";
 import Tools from "@deepseek-ai/dsh-tools";
+import * as NativeRegistry from "@deepseek-ai/dsh-tool-registry-native";
 import Prompt from "@deepseek-ai/dsh-system-prompt";
 import QuantService from "../src/host/index.js";
 import { HarnessBridge } from "../src/host/agent.js";
@@ -32,19 +35,29 @@ test("real Harness agent factory, scoped tools, durable inbox, followup, request
   let bridge: HarnessBridge | undefined,
     source: { dispose(): Promise<void> } | undefined;
   try {
-    for (const plugin of [Projections, Sessions, Agents, Llm, Tools, Prompt]) {
-      const fiber = root.plugin(plugin as never, {} as never);
-      await fiber;
-      fibers.push(fiber);
-    }
+    const sessionData = root.plugin(SessionData, {} as never);
+    await sessionData;
+    fibers.push(sessionData);
     const persistence = root.plugin(Persistence, {
       root: join(temp, "sessions"),
       compression: "none",
     } as never);
     await persistence;
     fibers.push(persistence);
+    for (const plugin of [
+      Sessions,
+      Projections,
+      Prompt,
+      Agents,
+      Llm,
+      Tools,
+      NativeRegistry,
+    ]) {
+      const fiber = root.plugin(plugin as never, {} as never);
+      await fiber;
+      fibers.push(fiber);
+    }
     const loop = root.plugin(AgentLoop, {
-      agents: [],
       maxParallelToolCalls: 1,
     } as never);
     await loop;
@@ -147,6 +160,13 @@ test("real Harness agent factory, scoped tools, durable inbox, followup, request
           to: ds.to,
           datasetIds: [ds.id],
           mode: "agent",
+          thresholds: {
+            minClosedTrades: 1,
+            minHoldoutDailyReturns: 1,
+            maxDrawdownPct: "100",
+            minExcessReturnPct: "-10000",
+          },
+          selectionBias: false,
         },
         "source",
       );
@@ -183,7 +203,7 @@ test("real Harness agent factory, scoped tools, durable inbox, followup, request
     assert.equal(actual.budgetUsed.modelRequests, 7);
     assert.equal(actual.budgetUsed.inputTokens, 700);
     assert.equal(actual.budgetUsed.outputTokens, 140);
-    assert.equal(actual.report!.facts.length, 48);
+    assert.equal(actual.report!.facts.length, 51);
     await root.sessionPersistence.flush();
     const reader = await root.sessionPersistence.open(
       actual.executionSessionId as SessionId,
@@ -196,7 +216,7 @@ test("real Harness agent factory, scoped tools, durable inbox, followup, request
       events.filter((e) => e.type === "assistant/message").length,
       7,
     );
-    assert.equal(root.tools.schemas().length, 0);
+    assert.equal(root.tools.getAll().length, 0);
     const backup = exportBackup(q.research),
       restored = new Research(join(temp, "restored"));
     restored.closed = true;
